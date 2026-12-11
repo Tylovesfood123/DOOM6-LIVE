@@ -1,39 +1,276 @@
-name: DOOM6 Telegram Test
+name: DOOM6 LIVE Scanner
 
 on:
+  schedule:
+    - cron: '*/6 * * * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: doom6-scanner
+  cancel-in-progress: false
+
 jobs:
-  test:
+  scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+
     steps:
-      - name: Diagnose Telegram
+      - name: Run DOOM6 Scanner
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
         run: |
           python3 - <<'PY'
-          import os, json, urllib.request, urllib.parse
-          import urllib.error
+          import os
+          import json
+          import re
+          import urllib.request
+          import urllib.parse
+          from datetime import datetime, timezone
 
-          token = os.environ["BOT_TOKEN"].strip()
-          chat = os.environ["CHAT_ID"].strip()
-          base = "https://api.telegram.org/bot" + token
+          API = "https://api.elections.kalshi.com/trade-api/v2"
+          TOKEN = os.environ["BOT_TOKEN"].strip()
+          CHAT = os.environ["CHAT_ID"].strip()
+
+          def get(url):
+              req = urllib.request.Request(
+                  url, headers={"User-Agent": "DOOM6/1.0"}
+              )
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  return json.load(r)
+
+          def send(message):
+              data = urllib.parse.urlencode({
+                  "chat_id": CHAT,
+                  "text": message
+              }).encode()
+              url = (
+                  "https://api.telegram.org/bot"
+                  + TOKEN + "/sendMessage"
+              )
+              try:
+                  with urllib.request.urlopen(
+                      url, data, timeout=15
+                  ) as r:
+                      return json.load(r)
+              except Exception:
+                  raise SystemExit("Telegram delivery failed.")
+
+          def number(value):
+              try:
+                  return float(value)
+              except (TypeError, ValueError):
+                  return None
+
+          def price(market, key):
+              value = number(market.get(key + "_dollars"))
+              if value is not None:
+                  return value
+              value = number(market.get(key))
+              return value / 100 if value is not None else None
+
+          def dt(value):
+              return datetime.fromisoformat(
+                  value.replace("Z", "+00:00")
+              )
+
+          def momentum(symbol):
+              url = (
+                  "https://api.exchange.coinbase.com/products/"
+                  + symbol + "-USD/candles?granularity=60"
+              )
+              rows = sorted(get(url), key=lambda x: x[0])
+              now = datetime.now(timezone.utc).timestamp()
+              rows = [
+                  r for r in rows
+                  if r[0] + 60 <= now
+              ]
+              if len(rows) < 7:
+                  return None
+              rows = rows[-7:]
+              if now - rows[-1][0] - 60 > 120:
+                  return None
+              if any(
+                  b[0] - a[0] != 60
+                  for a, b in zip(rows, rows[1:])
+              ):
+                  return None
+              closes = [float(r[4]) for r in rows]
+              if min(closes) <= 0:
+                  return None
+              previous = closes[-4] / closes[-7] - 1
+              recent = closes[-1] / closes[-4] - 1
+              return previous, recent
+
+          now = datetime.now(timezone.utc)
+          alerts = []
+          gaps = []
+          scanned = 0
+          cache = {}
+
+          symbols = [
+              "BTC", "ETH", "SOL", "XRP", "DOGE",
+              "BNB", "HYPE", "NEAR", "ZEC",
+              "ADA", "AVAX", "LINK", "LTC", "BCH"
+          ]
 
           try:
-              with urllib.request.urlopen(base + "/getMe") as r:
-                  bot = json.load(r)["result"]
-                  print("Bot username:", bot["username"])
+              series = get(API + "/series").get("series", [])
+          except Exception:
+              raise SystemExit("Kalshi discovery unavailable.")
 
-              data = urllib.parse.urlencode({
-                  "chat_id": chat,
-                  "text": "DOOM6 ONLINE"
-              }).encode()
+          selected = []
 
-              urllib.request.urlopen(base + "/sendMessage", data)
-              print("SUCCESS")
-          except urllib.error.HTTPError as e:
-              print("Telegram error:", e.code)
-              print(json.load(e).get("description"))
-              raise SystemExit(1)
+          for s in series:
+              ticker = str(s.get("ticker", ""))
+              description = " ".join([
+                  ticker,
+                  str(s.get("title", "")),
+                  str(s.get("frequency", ""))
+              ]).lower()
+
+              if re.search(
+                  r"15m|15[\s-]*min|fifteen[\s_-]*min",
+                  description
+              ):
+                  selected.append(ticker)
+
+          print("Discovered series:", len(selected))
+
+          for series_ticker in selected:
+              try:
+                  cursor = ""
+                  while True:
+                      params = urllib.parse.urlencode({
+                          "series_ticker": series_ticker,
+                          "status": "open",
+                          "limit": 100,
+                          "cursor": cursor
+                      })
+                      response = get(API + "/markets?" + params)
+
+                      for m in response.get("markets", []):
+                          try:
+                              opened = dt(m["open_time"])
+                              closed = dt(m["close_time"])
+                              current = datetime.now(timezone.utc)
+
+                              duration = (
+                                  closed - opened
+                              ).total_seconds()
+
+                              remaining = (
+                                  closed - current
+                              ).total_seconds()
+
+                              if not 840 <= duration <= 960:
+                                  continue
+
+                              if not opened <= current < closed:
+                                  continue
+
+                              if remaining < 180:
+                                  continue
+
+                              scanned += 1
+                              ticker = m["ticker"]
+
+                              yb = price(m, "yes_bid")
+                              ya = price(m, "yes_ask")
+                              nb = price(m, "no_bid")
+                              na = price(m, "no_ask")
+
+                              quotes = [yb, ya, nb, na]
+
+                              if any(q is None for q in quotes):
+                                  continue
+
+                              if not (
+                                  0 < yb <= ya < 1
+                                  and 0 < nb <= na < 1
+                              ):
+                                  continue
+
+                              if max(ya-yb, na-nb) > 0.04:
+                                  continue
+
+                              symbol = next((
+                                  x for x in symbols
+                                  if series_ticker.upper()
+                                  == "KX" + x + "15M"
+                              ), None)
+
+                              if not symbol:
+                                  gaps.append(series_ticker)
+                                  continue
+
+                              if symbol not in cache:
+                                  try:
+                                      cache[symbol] = momentum(symbol)
+                                  except Exception:
+                                      cache[symbol] = None
+
+                              result = cache[symbol]
+
+                              if result is None:
+                                  gaps.append(series_ticker)
+                                  continue
+
+                              prev, recent = result
+
+                              if prev <= -0.001 and recent >= 0.0015:
+                                  signal = "DOWN to UP reversal"
+                              elif prev >= 0.001 and recent <= -0.0015:
+                                  signal = "UP to DOWN reversal"
+                              else:
+                                  continue
+
+                              alerts.append((
+                                  abs(recent),
+                                  f"{symbol}: {signal}\n"
+                                  f"Market: {ticker}\n"
+                                  f"YES bid/ask: {yb:.0%}/{ya:.0%}\n"
+                                  f"NO bid/ask: {nb:.0%}/{na:.0%}\n"
+                                  f"Prior 3m: {prev:+.2%}\n"
+                                  f"Latest 3m: {recent:+.2%}\n"
+                                  f"Closes: {closed:%H:%M} UTC\n"
+                                  "Risk: reversal may fail.\n"
+                                  "Invalidation: momentum reverses again.\n"
+                                  "WATCH ONLY: edge, strike, fees and "
+                                  "executable depth not verified."
+                              ))
+
+                          except Exception:
+                              gaps.append(series_ticker)
+
+                      cursor = response.get("cursor")
+                      if not cursor:
+                          break
+
+              except Exception:
+                  gaps.append(series_ticker)
+
+          alerts.sort(key=lambda x: x[0], reverse=True)
+
+          print("Active contracts scanned:", scanned)
+          print("Reversal observations:", len(alerts))
+          print("Coverage gaps:", sorted(set(gaps)))
+
+          if alerts:
+              message = (
+                  "DOOM6 | REVERSAL WATCH\n"
+                  + now.strftime("%Y-%m-%d %H:%M UTC")
+                  + "\n\n"
+                  + "\n\n".join(a[1] for a in alerts[:4])
+                  + "\n\nRecheck live prices before acting."
+                  + "\nCoverage incomplete. No validated trade edge."
+              )
+              send(message)
+          else:
+              print("No qualifying reversal observations.")
+
           PY
