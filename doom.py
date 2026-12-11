@@ -2,16 +2,16 @@
 import os
 import json
 import time
+import math
 import re
 import threading
 import subprocess
 import textwrap
 import urllib.request
-
 from pathlib import Path
 from datetime import datetime, timezone
 
-VERSION = "DOOM V9.1"
+VERSION = "DOOM V10.0"
 
 ROOT = Path(__file__).resolve().parent
 
@@ -27,9 +27,6 @@ SHADOW = os.getenv("DOOM_SHADOW_MODE", "1") != "0"
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-if not SHADOW and (not TOKEN or not CHAT):
-    raise RuntimeError("Missing Telegram configuration")
-
 INTERVAL = max(
     60,
     int(os.getenv("SCAN_INTERVAL_SECONDS", "120"))
@@ -37,12 +34,16 @@ INTERVAL = max(
 
 REPORT_INTERVAL = 3600
 
+if not SHADOW and (not TOKEN or not CHAT):
+    raise RuntimeError("Missing Telegram configuration")
+
 WORK = Path(
     os.getenv("DOOM_DATA_DIR", "/app/data")
 ).resolve()
 
-if SHADOW:
-    WORK = WORK / "v9-shadow"
+WORK = WORK / (
+    "v10-test" if SHADOW else "v10-live"
+)
 
 WORK.mkdir(parents=True, exist_ok=True)
 os.chdir(WORK)
@@ -51,7 +52,6 @@ DATA = WORK / ".doom6"
 DATA.mkdir(exist_ok=True)
 
 LOCK = threading.Lock()
-
 PENDING = []
 
 RUNTIME = {
@@ -80,8 +80,8 @@ def now():
 
 def load(path):
     try:
-        result = json.loads(Path(path).read_text())
-        return result if isinstance(result, dict) else {}
+        value = json.loads(Path(path).read_text())
+        return value if isinstance(value, dict) else {}
     except Exception:
         return {}
 
@@ -95,9 +95,7 @@ def save(path, value):
 
 def telegram(method, payload):
     if SHADOW:
-        raise RuntimeError(
-            "Telegram network access disabled in shadow mode"
-        )
+        raise RuntimeError("Telegram disabled")
 
     url = (
         "https://api.telegram.org/bot"
@@ -107,9 +105,7 @@ def telegram(method, payload):
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),
-        headers={
-            "Content-Type": "application/json"
-        }
+        headers={"Content-Type": "application/json"}
     )
 
     try:
@@ -131,10 +127,7 @@ def telegram(method, payload):
 
 def send(message):
     if SHADOW:
-        print(
-            "SHADOW REPORT:\n" + message,
-            flush=True
-        )
+        print(message, flush=True)
         return
 
     telegram("sendMessage", {
@@ -151,6 +144,7 @@ def accuracy():
     evaluated = [
         p for p in ledger.values()
         if isinstance(p, dict)
+        and p.get("model") == "V10"
         and p.get("outcome") in ("UP", "DOWN")
     ]
 
@@ -161,52 +155,42 @@ def accuracy():
         for p in evaluated
     )
 
-    losses = total - wins
-
     rate = (
         f"{wins / total:.1%}"
         if total else "Collecting data"
     )
 
     assets = {}
-    confidence = {}
+    buckets = {}
+    brier = []
 
     for p in evaluated:
         asset = p.get("asset", "UNKNOWN")
 
-        group = assets.setdefault(
-            asset, [0, 0]
-        )
-
+        group = assets.setdefault(asset, [0, 0])
         group[0] += 1
-        group[1] += int(
-            p.get("correct") is True
-        )
+        group[1] += int(p.get("correct") is True)
 
-        score = p.get("confidence", 0)
+        confidence = p.get("confidence", 0.5)
 
-        if not isinstance(score, (int, float)):
-            continue
-
-        if score >= 0.90:
-            bucket = "90-100%"
-        elif score >= 0.80:
-            bucket = "80-89%"
-        elif score >= 0.70:
+        if confidence >= 0.80:
+            bucket = "80-85%"
+        elif confidence >= 0.70:
             bucket = "70-79%"
-        elif score >= 0.60:
+        elif confidence >= 0.60:
             bucket = "60-69%"
         else:
             bucket = "Below 60%"
 
-        group = confidence.setdefault(
-            bucket, [0, 0]
-        )
-
+        group = buckets.setdefault(bucket, [0, 0])
         group[0] += 1
-        group[1] += int(
-            p.get("correct") is True
-        )
+        group[1] += int(p.get("correct") is True)
+
+        probability = p.get("up")
+
+        if isinstance(probability, (float, int)):
+            outcome = int(p["outcome"] == "UP")
+            brier.append((probability - outcome) ** 2)
 
     lines = [
         VERSION + " | ACCURACY",
@@ -214,11 +198,17 @@ def accuracy():
         "",
         f"Evaluated: {total}",
         f"Correct: {wins}",
-        f"Incorrect: {losses}",
-        f"Directional accuracy: {rate}",
-        "",
-        "BY ASSET"
+        f"Incorrect: {total - wins}",
+        f"Directional accuracy: {rate}"
     ]
+
+    if brier:
+        lines.append(
+            f"Brier score: {sum(brier)/len(brier):.4f}"
+        )
+        lines.append("Lower Brier score is better.")
+
+    lines.extend(["", "BY ASSET"])
 
     for asset, values in sorted(
         assets.items(),
@@ -232,14 +222,9 @@ def accuracy():
             f"({correct/count:.0%})"
         )
 
-    lines.extend([
-        "",
-        "BY MODEL CONFIDENCE"
-    ])
+    lines.extend(["", "BY CONFIDENCE"])
 
-    for bucket, values in sorted(
-        confidence.items()
-    ):
+    for bucket, values in sorted(buckets.items()):
         count, correct = values
 
         lines.append(
@@ -249,11 +234,10 @@ def accuracy():
 
     lines.extend([
         "",
-        f"Shadow mode: {SHADOW}",
-        "Available rolling history.",
-        "Flat and unresolved forecasts excluded.",
+        "V10 forecasts only.",
+        "Flat and unresolved outcomes excluded.",
         "Overlapping forecasts may be correlated.",
-        "Model confidence is not calibrated.",
+        "Confidence is experimental.",
         "Not evidence of profitability.",
         "No automated trades."
     ])
@@ -275,8 +259,9 @@ def status():
         + f"\nScan interval: {INTERVAL}s"
         + f"\nLast scan: {r['last_scan']}"
         + f"\nScan duration: {r['duration']}s"
-        + f"\nShadow mode: {SHADOW}"
-        + "\nHourly reports enabled."
+        + f"\nTest mode: {SHADOW}"
+        + "\nVolatility-adjusted forecasts enabled."
+        + "\nHourly accuracy reports enabled."
         + "\nNo automated trades."
     )
 
@@ -284,10 +269,10 @@ def status():
 def help_menu():
     return (
         VERSION + " | COMMAND CENTER\n\n"
-        "/status - System status\n"
-        "/accuracy - Forecast evaluation\n"
+        "/status - System health\n"
+        "/accuracy - Model performance\n"
         "/predict - Directional forecasts\n"
-        "/updown - Directional rankings\n"
+        "/updown - UP/DOWN rankings\n"
         "/btc - Bitcoin\n"
         "/eth - Ethereum\n"
         "/sol - Solana\n"
@@ -318,6 +303,9 @@ def handle(text):
         text.strip().lower()
         .split()[0].split("@")[0]
     )
+
+    if not command.startswith("/"):
+        command = "/" + command
 
     if command in ("/start", "/help"):
         send(help_menu())
@@ -356,7 +344,6 @@ def handle(text):
 
 def telegram_worker():
     path = DATA / "telegram.json"
-
     offset = load(path).get("offset", 0)
 
     while True:
@@ -383,23 +370,16 @@ def telegram_worker():
                     handle(message.get("text", ""))
 
                 offset = update["update_id"] + 1
-
                 save(path, {"offset": offset})
 
         except Exception:
-            print(
-                "Telegram polling retry",
-                flush=True
-            )
+            print("Telegram polling retry", flush=True)
             time.sleep(5)
 
 
 def report_worker():
-    path = DATA / "v9_report.json"
-
-    last = load(path).get(
-        "last", time.time()
-    )
+    path = DATA / "v10_report.json"
+    last = load(path).get("last", time.time())
 
     while True:
         if time.time() - last >= REPORT_INTERVAL:
@@ -409,19 +389,13 @@ def report_worker():
                 save(path, {"last": last})
 
             except Exception:
-                print(
-                    "Report delivery retry",
-                    flush=True
-                )
+                print("Report delivery retry", flush=True)
 
         time.sleep(15)
 
 
 def fetch_original():
-    url = (
-        REPO + PIN
-        + "/.github/workflows/blank.yml"
-    )
+    url = REPO + PIN + "/.github/workflows/blank.yml"
 
     for attempt in range(5):
         try:
@@ -438,9 +412,7 @@ def fetch_original():
             )
             time.sleep(10)
 
-    raise RuntimeError(
-        "Unable to retrieve pinned scanner"
-    )
+    raise RuntimeError("Unable to retrieve scanner")
 
 
 def shell_block(source):
@@ -454,15 +426,104 @@ def shell_block(source):
     )
 
 
+V10_FORECAST = r'''
+def forecast(asset, d):
+    if not d:
+        return None
+
+    age = time.time() - d["timestamp"]
+
+    if not 0 <= age <= 120:
+        return None
+
+    sigma = d["sigma"]
+
+    if not math.isfinite(sigma) or sigma <= 0:
+        return None
+
+    try:
+        fast = math.log1p(d["m1"]) / sigma
+
+        medium = math.log1p(d["m3"]) / (
+            sigma * math.sqrt(3)
+        )
+
+        slow = math.log1p(d["m5"]) / (
+            sigma * math.sqrt(5)
+        )
+
+    except (ValueError, ZeroDivisionError):
+        return None
+
+    if not all(
+        math.isfinite(x)
+        for x in (fast, medium, slow)
+    ):
+        return None
+
+    fast = max(-3.0, min(3.0, fast))
+    medium = max(-3.0, min(3.0, medium))
+    slow = max(-3.0, min(3.0, slow))
+
+    aligned = (
+        fast > 0 and medium > 0 and slow > 0
+    ) or (
+        fast < 0 and medium < 0 and slow < 0
+    )
+
+    score = (
+        0.45 * fast
+        + 0.35 * medium
+        + 0.20 * slow
+    )
+
+    if not aligned:
+        score *= 0.45
+
+    signal, side = pattern(d)
+
+    score = max(-2.0, min(2.0, score))
+
+    p = cdf(score * 0.65)
+    p = max(0.15, min(0.85, p))
+
+    direction = "NEUTRAL"
+
+    if p >= 0.55:
+        direction = "UP"
+    elif p <= 0.45:
+        direction = "DOWN"
+
+    return {
+        "asset": asset,
+        "direction": direction,
+        "up": p,
+        "down": 1-p,
+        "confidence": max(p, 1-p),
+        "price": d["spot"],
+        "timestamp": d["timestamp"],
+        "target": d["timestamp"] + 900,
+        "source": d["source"],
+        "m1": d["m1"],
+        "m3": d["m3"],
+        "m5": d["m5"],
+        "sigma": sigma,
+        "aligned": aligned,
+        "pattern": signal or "NONE",
+        "model": "V10",
+        "momentum_score": score
+    }
+
+'''
+
+
 def prepare():
     wrapper = (
         ROOT / ".github/workflows/blank.yml"
     ).read_text()
 
     if "MAX_AUTO_ALERTS" not in wrapper:
-        raise RuntimeError(
-            "Expected V7 intelligence wrapper"
-        )
+        raise RuntimeError("Intelligence wrapper missing")
 
     original = fetch_original()
 
@@ -473,60 +534,39 @@ def prepare():
         )
 
         def mute(match):
-            indent = match.group(1)
-
             return (
                 match.group(0)
                 + "\n"
-                + indent
+                + match.group(1)
                 + "    return"
             )
 
         original, count = re.subn(
-            pattern,
-            mute,
-            original,
-            count=1
+            pattern, mute, original, count=1
         )
 
         if count != 1:
-            raise RuntimeError(
-                "Shadow safety guard missing"
-            )
+            raise RuntimeError("Safety guard missing")
 
     source_dir = WORK / ".github/workflows"
+    source_dir.mkdir(parents=True, exist_ok=True)
 
-    source_dir.mkdir(
-        parents=True,
-        exist_ok=True
-    )
-
-    (source_dir / "blank.yml").write_text(
-        original
-    )
+    (source_dir / "blank.yml").write_text(original)
 
     script = shell_block(wrapper)
 
-    start_marker = (
-        'state = Path(".doom6/telegram.json")'
-    )
-
+    start_marker = 'state = Path(".doom6/telegram.json")'
     end_marker = "source = Path("
 
     if start_marker not in script:
-        raise RuntimeError(
-            "Legacy polling boundary missing"
-        )
+        raise RuntimeError("Polling boundary missing")
 
     start = script.index(start_marker)
-
-    end = script.index(
-        end_marker, start
-    )
+    end = script.index(end_marker, start)
 
     replacement = (
         'commands = json.loads('
-        'os.environ.get("V9_REQUESTS", "[]"))\n'
+        'os.environ.get("V10_REQUESTS", "[]"))\n'
         'offset = 0\n\n'
     )
 
@@ -542,27 +582,61 @@ def prepare():
     )
 
     if offset_copy not in script:
-        raise RuntimeError(
-            "Legacy offset boundary missing"
-        )
+        raise RuntimeError("Offset boundary missing")
+
+    script = script.replace(offset_copy, ":")
+
+    forecast_start = "def forecast(asset, d):"
+    forecast_end = "def render(p):"
+
+    if forecast_start not in script:
+        raise RuntimeError("Forecast boundary missing")
+
+    start = script.index(forecast_start)
+    end = script.index(forecast_end, start)
+
+    script = (
+        script[:start]
+        + V10_FORECAST.strip()
+        + "\n\n"
+        + script[end:]
+    )
 
     script = script.replace(
-        offset_copy, ":"
+        "v7_predictions.json",
+        "v10_predictions.json"
+    )
+
+    script = script.replace(
+        "AUTO_THRESHOLD = 0.70",
+        "AUTO_THRESHOLD = 0.72"
+    )
+
+    script = script.replace(
+        "FLIP_THRESHOLD = 0.65",
+        "FLIP_THRESHOLD = 0.68"
+    )
+
+    script = script.replace(
+        "MAX_AUTO_ALERTS = 3",
+        "MAX_AUTO_ALERTS = 2"
+    )
+
+    script = script.replace(
+        "DOOM6 V7 |",
+        "DOOM V10 |"
     )
 
     if 'telegram("getUpdates"' in script:
-        raise RuntimeError(
-            "Duplicate Telegram poller detected"
-        )
+        raise RuntimeError("Duplicate poller detected")
 
     if SHADOW:
         script = script.replace(
-            'def send(message):',
-            'def send(message):\n    return',
+            "def send(message):",
+            "def send(message):\n    return",
             1
         )
 
-    # Check shell syntax before running.
     subprocess.run(
         ["bash", "-n"],
         input=script,
@@ -570,19 +644,24 @@ def prepare():
         check=True
     )
 
-    # Check the wrapper's embedded Python.
     wrapper_python = script.split(
         "python3 - <<'PY'\n", 1
     )[1].split("\nPY\n", 1)[0]
 
     compile(
         wrapper_python,
-        "doom_v9_wrapper",
+        "doom_v10_wrapper",
+        "exec"
+    )
+
+    compile(
+        V10_FORECAST,
+        "doom_v10_forecast",
         "exec"
     )
 
     print(
-        "Wrapper syntax checks passed",
+        "V10 model and wrapper syntax checks passed",
         flush=True
     )
 
@@ -605,31 +684,30 @@ if not SHADOW:
     try:
         send(
             VERSION + " | ONLINE\n\n"
+            "Volatility-adjusted momentum enabled.\n"
             "Independent command listener active.\n"
             f"Scan interval: {INTERVAL}s\n"
             "Hourly accuracy reports enabled.\n"
             "No automated trades."
         )
     except Exception:
-        print(
-            "Startup notification failed",
-            flush=True
-        )
+        print("Startup notification failed", flush=True)
 
 print(
     VERSION,
     "started",
-    "shadow:", SHADOW,
+    "test mode:", SHADOW,
     "interval:", INTERVAL,
     flush=True
 )
+
+consecutive_errors = 0
 
 while True:
     started = time.monotonic()
 
     with LOCK:
         RUNTIME["running"] = True
-
         batch = PENDING[:5]
         del PENDING[:5]
 
@@ -643,17 +721,13 @@ while True:
     )
 
     env["EVENT"] = "schedule"
-
-    env["V9_REQUESTS"] = json.dumps(batch)
+    env["V10_REQUESTS"] = json.dumps(batch)
 
     if SHADOW:
-        # Defense in depth: remove live Telegram
-        # credentials from the scanner subprocess.
         env.pop("TELEGRAM_BOT_TOKEN", None)
         env.pop("TELEGRAM_CHAT_ID", None)
-
-        env["BOT_TOKEN"] = "shadow-disabled"
-        env["CHAT_ID"] = "shadow-disabled"
+        env["BOT_TOKEN"] = "test-disabled"
+        env["CHAT_ID"] = "test-disabled"
 
     success = False
 
@@ -674,16 +748,10 @@ while True:
         )
 
     except subprocess.TimeoutExpired:
-        print(
-            "Scan timed out",
-            flush=True
-        )
+        print("Scan timed out", flush=True)
 
     except Exception:
-        print(
-            "Scan execution failed",
-            flush=True
-        )
+        print("Scan execution failed", flush=True)
 
     with LOCK:
         RUNTIME["running"] = False
@@ -695,8 +763,10 @@ while True:
 
         if success:
             RUNTIME["scans"] += 1
+            consecutive_errors = 0
         else:
             RUNTIME["errors"] += 1
+            consecutive_errors += 1
 
     if not success and batch:
         try:
@@ -710,6 +780,14 @@ while True:
 
     elapsed = time.monotonic() - started
 
-    time.sleep(
-        max(5, INTERVAL - elapsed)
-    )
+    delay = INTERVAL
+
+    if consecutive_errors:
+        delay = min(
+            900,
+            INTERVAL * (
+                2 ** min(consecutive_errors, 3)
+            )
+        )
+
+    time.sleep(max(5, delay - elapsed))
