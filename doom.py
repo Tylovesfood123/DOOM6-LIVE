@@ -1,7 +1,28 @@
 
-    if command == "/accuracy":
+import urllib.request
+
+URL = (
+    "https://raw.githubusercontent.com/"
+    "Tylovesfood123/DOOM6-LIVE/"
+    "0619a427e68930f269c5f4c77fb2b55d62a450ce/"
+    "doom.py"
+)
+
+with urllib.request.urlopen(
+    URL, timeout=45
+) as response:
+    source = response.read().decode("utf-8")
+
+source = source.replace(
+    'VERSION = "DOOM V10.0"',
+    'VERSION = "DOOM V10.1"'
+)
+
+marker = '''    if command == "/accuracy":
         send(accuracy())
-        return
+        return'''
+
+repair = '''
 
     if command in ("/updown", "/predict"):
         ledger = load(
@@ -35,30 +56,58 @@
             reverse=True
         )[:5]
 
-        lines = ["DOOM V10.1 | FRESH FORECASTS"]
+        lines = [
+            VERSION + " | FRESH FORECASTS",
+            now()
+        ]
 
         for p in ranked:
             lines.append(
-                f"{p['asset']} | {p['direction']}\n"
-                f"UP: {p['up']:.0%}\n"
-                f"DOWN: {p['down']:.0%}\n"
-                f"Reference: {p['price']:.8g}\n"
-                f"Feed: {p['source']}\n"
+                f"{p['asset']} | {p['direction']}\\n"
+                f"Model UP: {p['up']:.0%}\\n"
+                f"Model DOWN: {p['down']:.0%}\\n"
+                f"Reference: {p['price']:.8g}\\n"
+                f"Feed: {p['source']}\\n"
                 f"Age: {int(time.time()-p['timestamp'])}s"
             )
 
         if not ranked:
             lines.append(
-                "No fresh directional forecasts available.\n"
-                "Scanner continues in background."
+                "No fresh directional forecasts available.\\n"
+                "Background scanner remains active."
             )
 
         lines.append(
-            "Experimental model.\n"
-            "Not settlement probabilities.\n"
-            "No verified entry quote.\n"
+            "Experimental model.\\n"
+            "Not settlement probabilities.\\n"
+            "No verified entry quote.\\n"
             "No automated trades."
         )
 
-        send("\n\n".join(lines))
+        send("\\n\\n".join(lines))
         return
+'''
+
+if source.count(marker) != 1:
+    raise RuntimeError(
+        "Recovery source validation failed"
+    )
+
+source = source.replace(
+    marker,
+    marker + repair,
+    1
+)
+
+program = compile(
+    source,
+    __file__,
+    "exec"
+)
+
+print(
+    "DOOM V10.1 recovery syntax check passed",
+    flush=True
+)
+
+exec(program, globals())
