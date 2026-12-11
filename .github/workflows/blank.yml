@@ -1,4 +1,4 @@
-name: DOOM6 V3 Advanced Intelligence
+name: DOOM6 V4 Interactive Intelligence
 
 on:
   schedule:
@@ -15,26 +15,27 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 7
 
     steps:
-      - name: Load verified V3 scanner
+      - name: Load V3 intelligence engine
         uses: actions/checkout@v4
         with:
-          ref: 4ec80e363da9f4f47281cd9ddc4f65632050516d
+          ref: 4ec80e363da9f4f47281cd9c4f65632050516d
           persist-credentials: false
 
       - name: Restore intelligence history
         uses: actions/cache/restore@v4
         with:
           path: .doom6
-          key: doom6-v3-${{ github.run_id }}
+          key: doom6-v4-${{ github.run_id }}
           restore-keys: |
+            doom6-v4-
             doom6-v3-
             doom6-v21-
             doom6-v2-
 
-      - name: Run DOOM6 V3
+      - name: DOOM6 V4 Interactive Scanner
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -44,21 +45,117 @@ jobs:
           mkdir -p .doom6
 
           python3 - <<'PY'
-          from pathlib import Path
+          import os
+          import json
+          import urllib.request
+          import urllib.parse
           import textwrap
+          import time
+          from pathlib import Path
+
+          token = os.environ["BOT_TOKEN"].strip()
+          chat = os.environ["CHAT_ID"].strip()
+          base = "https://api.telegram.org/bot" + token
+          state = Path(".doom6/telegram.json")
+
+          def telegram(method, data):
+              try:
+                  req = urllib.request.Request(
+                      base + "/" + method,
+                      data=json.dumps(data).encode(),
+                      headers={
+                          "Content-Type": "application/json"
+                      }
+                  )
+                  with urllib.request.urlopen(
+                      req, timeout=12
+                  ) as r:
+                      result = json.load(r)
+                  if not result.get("ok"):
+                      raise RuntimeError()
+                  return result["result"]
+              except Exception:
+                  raise RuntimeError(
+                      "Telegram request failed"
+                  ) from None
+
+          def send(text):
+              telegram("sendMessage", {
+                  "chat_id": chat,
+                  "text": text[:4000]
+              })
+
+          try:
+              saved = json.loads(state.read_text())
+          except Exception:
+              saved = {"offset": 0}
+
+          updates = telegram("getUpdates", {
+              "offset": saved.get("offset", 0),
+              "timeout": 0,
+              "allowed_updates": ["message"],
+              "limit": 100
+          })
+
+          commands = []
+          offset = saved.get("offset", 0)
+
+          for update in updates:
+              offset = max(
+                  offset, update["update_id"] + 1
+              )
+
+              message = update.get("message", {})
+
+              if str(
+                  message.get("chat", {}).get("id")
+              ) != chat:
+                  continue
+
+              if time.time() - message.get(
+                  "date", 0
+              ) > 900:
+                  continue
+
+              text = message.get("text", "").lower()
+
+              if not text:
+                  continue
+
+              if text in ("/start", "/help", "help"):
+                  send(
+                      "DOOM6 V4 COMMANDS\n\n"
+                      "/updown - Directional watches\n"
+                      "/btc - Bitcoin\n"
+                      "/eth - Ethereum\n"
+                      "/sol - Solana\n"
+                      "/combo - Two-market watches\n"
+                      "/best - Best estimated value\n"
+                      "/flip - Reversals\n"
+                      "/fakeout - Failed breakouts\n"
+                      "/early - Early watches\n"
+                      "/exit - Exit watches\n"
+                      "/scan - Fresh scan\n"
+                      "/status - System health\n\n"
+                      "Requests run when GitHub starts."
+                  )
+              else:
+                  commands.append(text)
+
+          if commands:
+              send(
+                  "DOOM6 V4 | REQUEST RECEIVED\n\n"
+                  "Checking fresh market data.\n"
+                  "Unqualified opportunities will be skipped."
+              )
 
           source = Path(
               ".github/workflows/blank.yml"
           ).read_text()
 
-          marker = "        run: |\n"
-
-          if marker not in source:
-              raise RuntimeError("Scanner source missing")
-
-          block = source.split(marker, 1)[1]
-
-          block = block.split(
+          block = source.split(
+              "        run: |\n", 1
+          )[1].split(
               "\n      - name: Save intelligence history",
               1
           )[0]
@@ -68,14 +165,117 @@ jobs:
           if "DOOM6 V3 | SYSTEM HEALTH" not in script:
               raise RuntimeError("Invalid scanner source")
 
-          Path("/tmp/doom6-v3.sh").write_text(script)
+          hook = '''
+          import json as command_json
+
+          requests = command_json.loads(
+              os.environ.get("DOOM6_REQUESTS", "[]")
+          )
+
+          for question in requests:
+              q = question.lower()
+              results = []
+
+              if "combo" in q:
+                  for pair in pairs:
+                      a, b = pair["a"], pair["b"]
+                      if refresh(a) and refresh(b):
+                          results.append(
+                              a["text"] + "\\n\\n"
+                              + b["text"] + "\\n"
+                              + "Correlation: "
+                              + str(round(pair["rho"], 2))
+                              + "\\nCombined estimated cost: $"
+                              + str(round(pair["cost"], 2))
+                              + "\\nTwo separate contracts."
+                          )
+
+              elif "status" in q:
+                  results.append(report)
+
+              else:
+                  asset = next(
+                      (x for x in ("BTC", "ETH", "SOL")
+                       if x.lower() in q),
+                      None
+                  )
+
+                  for a in alerts:
+                      if asset and a["asset"] != asset:
+                          continue
+
+                      text = a["text"].lower()
+
+                      if "fakeout" in q and not any(
+                          x in text for x in
+                          ("fakeout", "failed")
+                      ):
+                          continue
+
+                      if "flip" in q and "reversal" not in text:
+                          continue
+
+                      if "early" in q and "early" not in text:
+                          continue
+
+                      if "exit" in q:
+                          if a["kind"] != "exit":
+                              continue
+                      elif a["kind"] != "entry":
+                          continue
+
+                      if a["kind"] == "entry" and refresh(a):
+                          results.append(a["text"])
+
+              if not results:
+                  results = [
+                      "SKIP — No qualifying fresh "
+                      "opportunity verified for this request."
+                  ]
+
+              send(
+                  "DOOM6 V4 | INTERACTIVE RESPONSE\\n"
+                  + utc().strftime("%Y-%m-%d %H:%M:%S UTC")
+                  + "\\nRequest: " + question[:150]
+                  + "\\n\\n"
+                  + "\\n\\n".join(results[:2])[:3200]
+                  + "\\n\\nExperimental model."
+                  + "\\nFees and settlement basis unverified."
+                  + "\\nNo automated trades."
+              )
+          '''
+
+          if "\nPY\n" not in script:
+              raise RuntimeError("Scanner boundary missing")
+
+          script = script.replace(
+              "\nPY\n",
+              "\n" + textwrap.dedent(hook) + "\nPY\n",
+              1
+          )
+
+          script = script.replace(
+              "DOOM6 V3 |", "DOOM6 V4 |"
+          )
+
+          Path("/tmp/doom6-v4.sh").write_text(script)
+          Path("/tmp/doom6-requests.json").write_text(
+              json.dumps(commands[:5])
+          )
+          Path("/tmp/doom6-offset.json").write_text(
+              json.dumps({"offset": offset})
+          )
           PY
 
-          bash /tmp/doom6-v3.sh
+          export DOOM6_REQUESTS="$(cat /tmp/doom6-requests.json)"
+
+          bash /tmp/doom6-v4.sh
+
+          cp /tmp/doom6-offset.json .doom6/telegram.json
 
       - name: Save intelligence history
         if: always()
         uses: actions/cache/save@v4
         with:
           path: .doom6
-          key: doom6-v3-${{ github.run_id }}
+          key: doom6-v4-${{ github.run_id }}
