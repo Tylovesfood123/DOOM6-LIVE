@@ -1,4 +1,4 @@
-name: DOOM6 V2.1 Reliability Scanner
+name: DOOM6 V3 Advanced Intelligence
 
 on:
   schedule:
@@ -15,19 +15,20 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 6
 
     steps:
-      - name: Restore history
+      - name: Restore intelligence history
         uses: actions/cache/restore@v4
         with:
           path: .doom6
-          key: doom6-v21-${{ github.run_id }}
+          key: doom6-v3-${{ github.run_id }}
           restore-keys: |
+            doom6-v3-
             doom6-v21-
             doom6-v2-
 
-      - name: Run DOOM6 V2.1
+      - name: Run DOOM6 V3
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -43,6 +44,7 @@ jobs:
           import time
           import re
           import statistics
+          import itertools
           import urllib.request
           import urllib.parse
           import urllib.error
@@ -51,11 +53,10 @@ jobs:
           API = "https://api.elections.kalshi.com/trade-api/v2"
           TOKEN = os.environ["BOT_TOKEN"].strip()
           CHAT = os.environ["CHAT_ID"].strip()
-          KEY = os.environ.get("DATA_KEY", "").strip()
+          KEY = os.environ.get("DATA_KEY","").strip()
+
           START = time.monotonic()
-          DEADLINE = START + 235
-          HISTORY = ".doom6/history.json"
-          HEALTH = ".doom6/health.json"
+          DEADLINE = START+280
 
           MIN_DEPTH = 10
           MIN_REMAINING = 180
@@ -63,19 +64,31 @@ jobs:
           MIN_ENTRY = 0.20
           MAX_ENTRY = 0.80
           MIN_EDGE = 0.08
+          MAX_CORRELATION = 0.65
+
+          HISTORY = ".doom6/history.json"
+          HEALTH = ".doom6/health.json"
+          SIGNALS = ".doom6/signals.json"
+          COMBOS = ".doom6/combos.json"
+          OBSERVATIONS = ".doom6/observations.json"
 
           errors = {}
           gaps = set()
           feeds = {}
           alerts = []
           last_request = {}
+          blocked = set()
 
           stats = {
-              "series": 0,
-              "scanned": 0,
-              "fresh": 0,
-              "strike": 0,
-              "liquid": 0
+              "series":0,
+              "scanned":0,
+              "fresh":0,
+              "strike":0,
+              "liquid":0,
+              "fakeouts":0,
+              "early":0,
+              "settled":0,
+              "combos":0
           }
 
           crypto = set("""
@@ -85,14 +98,14 @@ jobs:
           """.split())
 
           commodities = {
-              "GOLD": "XAU/USD",
-              "SILVER": "XAG/USD",
-              "PLATINUM": "XPT/USD",
-              "PALLADIUM": "XPD/USD",
-              "WTI": "WTI/USD",
-              "BRENT": "BRENT/USD",
-              "NATGAS": "NG/USD",
-              "COPPER": "XCU/USD"
+              "GOLD":["XAU/USD"],
+              "SILVER":["XAG/USD"],
+              "PLATINUM":["XPT/USD"],
+              "PALLADIUM":["XPD/USD"],
+              "WTI":["WTI/USD"],
+              "BRENT":["BRENT/USD"],
+              "NATGAS":["NG/USD"],
+              "COPPER":["XCU/USD"]
           }
 
           currencies = set("""
@@ -108,101 +121,130 @@ jobs:
               except Exception:
                   return {}
 
-          def save(path, value):
-              tmp = path + ".tmp"
-              with open(tmp, "w") as f:
-                  json.dump(value, f)
-              os.replace(tmp, path)
+          def save(path,value):
+              tmp = path+".tmp"
+              with open(tmp,"w") as f:
+                  json.dump(value,f)
+              os.replace(tmp,path)
 
           history = load(HISTORY)
           health = load(HEALTH)
+          signals = load(SIGNALS)
+          combos = load(COMBOS)
+          observations = load(OBSERVATIONS)
 
-          def get(url, provider):
+          def error(label):
+              errors[label]=errors.get(label,0)+1
+
+          def get(url,provider):
+              if provider in blocked:
+                  raise RuntimeError("Provider blocked")
+
               for attempt in range(3):
-                  if time.monotonic() > DEADLINE:
-                      raise TimeoutError("Scan budget")
-
-                  interval = 0.4
-                  if provider == "twelvedata":
-                      interval = 8
-
-                  wait = interval - (
-                      time.monotonic()
-                      - last_request.get(provider, 0)
+                  interval = (
+                      8 if provider=="twelvedata"
+                      else 0.4
                   )
 
-                  if wait > 0:
-                      time.sleep(wait)
+                  wait = max(
+                      0,
+                      interval-time.monotonic()
+                      +last_request.get(provider,0)
+                  )
 
-                  last_request[provider] = time.monotonic()
+                  if time.monotonic()+wait+8>DEADLINE:
+                      raise TimeoutError("Scan budget")
+
+                  time.sleep(wait)
+                  last_request[provider]=time.monotonic()
 
                   try:
                       req = urllib.request.Request(
                           url,
                           headers={
-                              "User-Agent": "DOOM6-V21",
-                              "Accept": "application/json"
+                              "User-Agent":"DOOM6-V3",
+                              "Accept":"application/json"
                           }
                       )
 
                       with urllib.request.urlopen(
-                          req, timeout=7
+                          req,timeout=7
                       ) as r:
-                          result = json.load(r)
+                          data=json.load(r)
 
-                      if isinstance(result, dict):
-                          if result.get("status") == "error":
-                              raise ValueError("Provider error")
+                      if isinstance(data,dict):
+                          if data.get("status")=="error":
+                              code=data.get("code")
 
-                      return result
+                              if code in (401,403,429):
+                                  blocked.add(provider)
+
+                              error(
+                                  provider+": API error "
+                                  +str(code)
+                              )
+
+                              raise ValueError("API error")
+
+                      return data
 
                   except urllib.error.HTTPError as e:
-                      label = provider + ": HTTP " + str(e.code)
-                      errors[label] = errors.get(label, 0) + 1
+                      error(
+                          provider+": HTTP "+str(e.code)
+                      )
+
+                      if e.code in (401,403):
+                          blocked.add(provider)
+                          raise RuntimeError("Access denied")
 
                       if e.code not in (
-                          429, 500, 502, 503, 504
+                          429,500,502,503,504
                       ):
-                          raise RuntimeError(label)
+                          raise RuntimeError("HTTP failure")
 
-                      delay = 2 ** attempt
+                      delay=2**attempt
 
                       try:
-                          delay = max(
+                          delay=max(
                               delay,
                               float(e.headers.get(
-                                  "Retry-After", delay
+                                  "Retry-After",delay
                               ))
                           )
                       except Exception:
                           pass
 
-                      if time.monotonic()+delay > DEADLINE:
+                      if time.monotonic()+delay>DEADLINE:
+                          blocked.add(provider)
                           raise TimeoutError("Rate limit")
 
                       time.sleep(delay)
 
-                  except Exception as e:
-                      label = provider + ": " + type(e).__name__
-                      errors[label] = errors.get(label, 0) + 1
-                      time.sleep(2 ** attempt)
+                  except ValueError:
+                      raise
 
-              raise RuntimeError(provider + " unavailable")
+                  except Exception as e:
+                      error(
+                          provider+": "+type(e).__name__
+                      )
+                      time.sleep(2**attempt)
+
+              raise RuntimeError("Provider unavailable")
 
           def send(message):
-              url = (
+              url=(
                   "https://api.telegram.org/bot"
-                  + TOKEN + "/sendMessage"
+                  +TOKEN+"/sendMessage"
               )
 
-              payload = urllib.parse.urlencode({
-                  "chat_id": CHAT,
-                  "text": message[:3900]
+              payload=urllib.parse.urlencode({
+                  "chat_id":CHAT,
+                  "text":message[:3900]
               }).encode()
 
               try:
                   with urllib.request.urlopen(
-                      url, payload, timeout=15
+                      url,payload,timeout=12
                   ) as r:
                       if not json.load(r).get("ok"):
                           raise ValueError()
@@ -211,33 +253,40 @@ jobs:
 
           def num(x):
               try:
-                  v = float(x)
+                  v=float(x)
                   return v if math.isfinite(v) else None
               except Exception:
                   return None
 
           def dt(x):
               return datetime.fromisoformat(
-                  x.replace("Z", "+00:00")
+                  x.replace("Z","+00:00")
               ).timestamp()
 
-          def price(m, key):
-              v = num(m.get(key+"_dollars"))
+          def utc(t=None):
+              return datetime.fromtimestamp(
+                  time.time() if t is None else t,
+                  timezone.utc
+              )
+
+          def price(m,key):
+              v=num(m.get(key+"_dollars"))
+
               if v is not None:
                   return v
-              v = num(m.get(key))
+
+              v=num(m.get(key))
               return v/100 if v is not None else None
 
           def fee(p):
-              # Illustrative standard one-contract fee.
               return math.ceil(
                   7*p*(1-p)-1e-10
               )/100
 
-          def normalize(rows, source):
-              now = time.time()
+          def normalize(rows,source):
+              now=time.time()
 
-              rows = sorted({
+              rows=sorted({
                   int(t):float(p)
                   for t,p in rows
                   if float(p)>0 and t+60<=now
@@ -247,7 +296,7 @@ jobs:
                   raise ValueError("Insufficient candles")
 
               if now-rows[-1][0]-60>120:
-                  raise ValueError("Stale candles")
+                  raise ValueError("Stale feed")
 
               if any(
                   b[0]-a[0]!=60
@@ -255,12 +304,16 @@ jobs:
               ):
                   raise ValueError("Candle gaps")
 
-              p = [x[1] for x in rows]
+              p=[x[1] for x in rows]
 
-              sigma = statistics.stdev([
-                  math.log(b/a)
-                  for a,b in zip(p,p[1:])
-              ])
+              returns={
+                  str(b[0]):math.log(b[1]/a[1])
+                  for a,b in zip(rows,rows[1:])
+              }
+
+              sigma=statistics.stdev(
+                  returns.values()
+              )
 
               if sigma<=0:
                   raise ValueError("Zero volatility")
@@ -275,28 +328,30 @@ jobs:
                   "prior3":p[-4]/p[-7]-1,
                   "sigma":sigma,
                   "high":max(p[-11:-1]),
-                  "low":min(p[-11:-1])
+                  "low":min(p[-11:-1]),
+                  "closes":p,
+                  "returns":returns
               }
 
-          def coinbase(symbol):
-              url = (
+          def coinbase(asset):
+              url=(
                   "https://api.exchange.coinbase.com/products/"
-                  +symbol+"-USD/candles?granularity=60"
+                  +asset+"-USD/candles?granularity=60"
               )
 
-              rows = get(url,"coinbase")
+              rows=get(url,"coinbase")
 
               return normalize(
                   [(r[0],r[4]) for r in rows],
                   "Coinbase USD"
               )
 
-          def kraken(symbol):
-              pair = (
-                  "XBT" if symbol=="BTC" else symbol
+          def kraken(asset):
+              pair=(
+                  "XBT" if asset=="BTC" else asset
               )+"USD"
 
-              url = (
+              url=(
                   "https://api.kraken.com/0/public/OHLC?"
                   +urllib.parse.urlencode({
                       "pair":pair,
@@ -304,15 +359,13 @@ jobs:
                   })
               )
 
-              data = get(url,"kraken")
+              data=get(url,"kraken")
 
               if data.get("error"):
-                  raise ValueError("Kraken pair unavailable")
+                  raise ValueError("Pair unavailable")
 
-              result = data["result"]
-
-              rows = next(
-                  v for k,v in result.items()
+              rows=next(
+                  v for k,v in data["result"].items()
                   if k!="last"
               )
 
@@ -323,9 +376,9 @@ jobs:
 
           def twelve(symbol):
               if not KEY:
-                  raise ValueError("API key missing")
+                  raise ValueError("Missing API key")
 
-              params = urllib.parse.urlencode({
+              params=urllib.parse.urlencode({
                   "symbol":symbol,
                   "interval":"1min",
                   "outputsize":61,
@@ -333,16 +386,15 @@ jobs:
                   "apikey":KEY
               })
 
-              data = get(
+              data=get(
                   "https://api.twelvedata.com/time_series?"
-                  +params,
-                  "twelvedata"
+                  +params,"twelvedata"
               )
 
-              rows = []
+              rows=[]
 
               for r in data.get("values",[]):
-                  t = datetime.fromisoformat(
+                  t=datetime.fromisoformat(
                       r["datetime"]
                   ).replace(tzinfo=timezone.utc)
 
@@ -350,16 +402,30 @@ jobs:
                       t.timestamp(),float(r["close"])
                   ))
 
-              return normalize(rows,"Twelve Data "+symbol)
+              return normalize(
+                  rows,"Twelve Data "+symbol
+              )
+
+          def commodity_symbols(asset):
+              # Optional user-verified provider symbols.
+              custom=load(".doom6/commodity_symbols.json")
+              extra=custom.get(asset,[])
+
+              if not isinstance(extra,list):
+                  extra=[]
+
+              return list(dict.fromkeys(
+                  commodities.get(asset,[])+extra
+              ))
 
           def underlying(asset):
               if asset in feeds:
                   return feeds[asset]
 
-              providers = []
+              providers=[]
 
               if asset in crypto:
-                  providers = [
+                  providers=[
                       lambda:coinbase(asset),
                       lambda:kraken(asset)
                   ]
@@ -370,8 +436,9 @@ jobs:
                       )
 
               elif asset in commodities:
-                  providers = [
-                      lambda:twelve(commodities[asset])
+                  providers=[
+                      lambda s=s:twelve(s)
+                      for s in commodity_symbols(asset)
                   ]
 
               elif (
@@ -379,7 +446,7 @@ jobs:
                   and asset[:3] in currencies
                   and asset[3:] in currencies
               ):
-                  providers = [
+                  providers=[
                       lambda:twelve(
                           asset[:3]+"/"+asset[3:]
                       )
@@ -387,86 +454,233 @@ jobs:
 
               for provider in providers:
                   try:
-                      data = provider()
-                      feeds[asset] = data
-                      return data
+                      d=provider()
+                      feeds[asset]=d
+                      return d
                   except Exception as e:
-                      label = asset+": "+type(e).__name__
-                      errors[label] = errors.get(label,0)+1
+                      error(asset+": "+type(e).__name__)
 
-              feeds[asset] = None
+              feeds[asset]=None
               return None
 
-          def depth(ticker,side,ask):
-              data = get(
+          def book(ticker,side):
+              data=get(
                   API+"/markets/"+ticker+"/orderbook",
                   "kalshi"
               )
 
-              book = data.get("orderbook_fp")
+              fp=data.get("orderbook_fp")
 
-              if book:
-                  key = (
-                      "no_dollars" if side=="YES"
-                      else "yes_dollars"
-                  )
-                  scale = 1
+              if fp:
+                  yes=fp.get("yes_dollars") or []
+                  no=fp.get("no_dollars") or []
+                  scale=1
               else:
-                  book = data.get("orderbook") or {}
-                  key = "no" if side=="YES" else "yes"
-                  scale = 100
+                  legacy=data.get("orderbook") or {}
+                  yes=legacy.get("yes") or []
+                  no=legacy.get("no") or []
+                  scale=100
 
-              levels = []
+              def levels(rows):
+                  out=[]
 
-              for row in book.get(key,[]) or []:
-                  p,q = num(row[0]),num(row[1])
+                  for row in rows:
+                      p,q=num(row[0]),num(row[1])
 
-                  if p is not None and q is not None and q>0:
-                      levels.append((1-p/scale,q))
+                      if (
+                          p is not None
+                          and q is not None
+                          and q>0
+                      ):
+                          out.append((p/scale,q))
 
-              if not levels:
-                  return 0
+                  return out
 
-              best = min(p for p,q in levels)
+              own=levels(yes if side=="YES" else no)
+              opp=levels(no if side=="YES" else yes)
 
-              if abs(best-ask)>0.00001:
-                  return 0
+              if not own or not opp:
+                  return None
 
-              return sum(
-                  q for p,q in levels
-                  if abs(p-best)<0.00001
+              bid=max(p for p,q in own)
+              ask=1-max(p for p,q in opp)
+
+              quantity=sum(
+                  q for p,q in opp
+                  if abs(1-p-ask)<0.00001
               )
+
+              bid_depth=sum(
+                  q for p,q in own
+                  if abs(p-bid)<0.00001
+              )
+
+              if not 0<bid<=ask<1:
+                  return None
+
+              return bid,ask,quantity,bid_depth
 
           def cdf(z):
               return (1+math.erf(z/math.sqrt(2)))/2
 
           def model(d,strike,remaining,side):
-              results = []
+              results=[]
 
-              horizon = max(
-                  (remaining+time.time()-d["timestamp"])/60,
-                  1
+              horizon=max(
+                  (remaining+time.time()
+                   -d["timestamp"])/60,1
               )
 
               for vol in (0.8,1,1.5):
                   for basis in (-0.001,0,0.001):
-                      spot = d["spot"]*(1+basis)
+                      spot=d["spot"]*(1+basis)
 
-                      z = math.log(spot/strike)/(
-                          d["sigma"]*vol*math.sqrt(horizon)
+                      z=math.log(spot/strike)/(
+                          d["sigma"]*vol
+                          *math.sqrt(horizon)
                       )
 
-                      p = cdf(z)
+                      p=cdf(z)
+
                       results.append(
                           p if side=="YES" else 1-p
                       )
 
               return min(results),max(results)
 
+          def pattern(d):
+              p=d["closes"]
+
+              old_high=max(p[-12:-2])
+              old_low=min(p[-12:-2])
+
+              if (
+                  p[-2]>old_high
+                  and p[-1]<old_high
+                  and d["m1"]<-0.0005
+              ):
+                  return "FAILED UP BREAKOUT","NO"
+
+              if (
+                  p[-2]<old_low
+                  and p[-1]>old_low
+                  and d["m1"]>0.0005
+              ):
+                  return "FAILED DOWN BREAKOUT","YES"
+
+              if (
+                  d["prior3"]<-0.001
+                  and d["m3"]>0.0015
+                  and d["m1"]>0
+              ):
+                  return "DOWN TO UP FLIP","YES"
+
+              if (
+                  d["prior3"]>0.001
+                  and d["m3"]<-0.0015
+                  and d["m1"]<0
+              ):
+                  return "UP TO DOWN FLIP","NO"
+
+              if (
+                  d["spot"]>d["high"]
+                  and d["m3"]>0.001
+                  and d["m5"]>0
+              ):
+                  return "UP BREAKOUT","YES"
+
+              if (
+                  d["spot"]<d["low"]
+                  and d["m3"]<-0.001
+                  and d["m5"]<0
+              ):
+                  return "DOWN BREAKOUT","NO"
+
+              if (
+                  abs(d["m1"])>0.001
+                  and d["m1"]*d["m3"]>0
+                  and d["m3"]*d["m5"]>0
+              ):
+                  return (
+                      "MOMENTUM WATCH",
+                      "YES" if d["m3"]>0 else "NO"
+                  )
+
+              if (
+                  d["prior3"]<-0.001
+                  and d["m1"]>0.0007
+                  and d["m3"]>0
+              ):
+                  return "EARLY UP REVERSAL","YES"
+
+              if (
+                  d["prior3"]>0.001
+                  and d["m1"]<-0.0007
+                  and d["m3"]<0
+              ):
+                  return "EARLY DOWN REVERSAL","NO"
+
+              return None,(
+                  "YES" if d["m3"]>0 else "NO"
+              )
+
+          def settle_signals():
+              for sid,s in list(signals.items()):
+                  if time.monotonic()>START+35:
+                      break
+
+                  if s.get("result"):
+                      continue
+
+                  if time.time()<s["close"]+60:
+                      continue
+
+                  if (
+                      time.time()
+                      -s.get("last_check",0)<600
+                  ):
+                      continue
+
+                  s["last_check"]=time.time()
+
+                  try:
+                      m=get(
+                          API+"/markets/"+s["ticker"],
+                          "kalshi"
+                      ).get("market",{})
+
+                      result=m.get("result")
+
+                      if (
+                          m.get("status") not in (
+                              "finalized","settled"
+                          )
+                          or result not in ("yes","no")
+                      ):
+                          continue
+
+                      win=result.upper()==s["side"]
+
+                      s["result"]=result
+                      s["win"]=win
+                      s["settled_at"]=time.time()
+
+                      s["net"]=(
+                          (1 if win else 0)
+                          -s["ask"]-fee(s["ask"])
+                      )
+
+                      stats["settled"]+=1
+
+                  except Exception as e:
+                      error(
+                          "Settlement: "+type(e).__name__
+                      )
+
           def scan_market(m,st):
-              now = time.time()
-              opened = dt(m["open_time"])
-              closed = dt(m["close_time"])
+              now=time.time()
+              opened=dt(m["open_time"])
+              closed=dt(m["close_time"])
 
               if not 840<=closed-opened<=960:
                   return
@@ -476,12 +690,12 @@ jobs:
 
               stats["scanned"]+=1
 
-              ticker = m["ticker"]
-              asset = re.sub(
+              ticker=m["ticker"]
+              asset=re.sub(
                   r"^KX|15M$","",st.upper()
               )
 
-              yb,ya,nb,na = [
+              yb,ya,nb,na=[
                   price(m,k) for k in (
                       "yes_bid","yes_ask",
                       "no_bid","no_ask"
@@ -492,65 +706,39 @@ jobs:
                   return
 
               if not (
-                  0<yb<=ya<1 and 0<nb<=na<1
+                  0<yb<=ya<1
+                  and 0<nb<=na<1
               ):
                   return
 
-              d = underlying(asset)
+              d=underlying(asset)
 
               if not d:
                   gaps.add(st+": no fresh feed")
                   return
 
-              now = time.time()
-              remaining = closed-now
+              now=time.time()
+              remaining=closed-now
 
               if now-d["timestamp"]>120:
                   gaps.add(st+": feed expired")
                   return
 
+              if remaining<=0:
+                  return
+
               stats["fresh"]+=1
 
-              side = "YES" if d["m3"]>0 else "NO"
-              signal = None
+              signal,side=pattern(d)
 
-              if (
-                  d["prior3"]<-0.001
-                  and d["m3"]>0.0015
-                  and d["m1"]>0
-              ):
-                  signal = "DOWN TO UP FLIP"
+              if signal and "FAILED" in signal:
+                  stats["fakeouts"]+=1
 
-              elif (
-                  d["prior3"]>0.001
-                  and d["m3"]<-0.0015
-                  and d["m1"]<0
-              ):
-                  signal = "UP TO DOWN FLIP"
+              if signal and "EARLY" in signal:
+                  stats["early"]+=1
 
-              elif (
-                  d["spot"]>d["high"]
-                  and d["m3"]>0.001
-                  and d["m5"]>0
-              ):
-                  signal = "UP BREAKOUT"
-
-              elif (
-                  d["spot"]<d["low"]
-                  and d["m3"]<-0.001
-                  and d["m5"]<0
-              ):
-                  signal = "DOWN BREAKOUT"
-
-              elif (
-                  abs(d["m1"])>0.001
-                  and d["m1"]*d["m3"]>0
-                  and d["m3"]*d["m5"]>0
-              ):
-                  signal = "MOMENTUM WATCH"
-
-              old = history.get(ticker,{})
-              record = dict(old)
+              old=history.get(ticker,{})
+              record=dict(old)
 
               record.update({
                   "time":now,
@@ -566,44 +754,73 @@ jobs:
 
               history[ticker]=record
 
-              old_side = old.get("watch_side")
-              old_price = num(old.get("watch_price"))
+              observations[
+                  ticker+"-"+str(int(now))
+              ]=dict(record)
+
+              old_side=old.get("watch_side")
+              old_price=num(old.get("watch_price"))
 
               if old_side and old_price is not None:
-                  exit_bid = yb if old_side=="YES" else nb
+                  exit_book=book(ticker,old_side)
 
-                  net = (
-                      exit_bid-old_price
-                      -fee(old_price)-fee(exit_bid)
-                  )
+                  if exit_book:
+                      exit_bid=exit_book[0]
 
-                  invalid = (
-                      side!=old_side
-                      and abs(d["m3"])>0.001
-                  )
-
-                  if remaining>0 and (net>=0.10 or invalid):
-                      label = (
-                          "INVALIDATION WATCH" if invalid
-                          else "PROFIT WATCH"
+                      net=(
+                          exit_bid-old_price
+                          -fee(old_price)-fee(exit_bid)
                       )
 
-                      alerts.append((
-                          2,
-                          f"{label} | {asset}\n"
-                          f"{ticker}\n"
-                          f"Prior watch: {old_side} "
-                          f"{old_price:.0%}\n"
-                          f"Snapshot bid: {exit_bid:.0%}\n"
-                          f"Hypothetical net: {net:+.0%}\n"
-                          "Fees and exit fill unverified.",
-                          ticker,"exit",None,None
-                      ))
+                      invalid=(
+                          side!=old_side
+                          and abs(d["m3"])>0.001
+                      )
+
+                      fading=(
+                          old_side=="YES"
+                          and d["m1"]<-0.0007
+                      ) or (
+                          old_side=="NO"
+                          and d["m1"]>0.0007
+                      )
+
+                      if (
+                          exit_book[3]>=MIN_DEPTH
+                          and (
+                              net>=0.10 or invalid
+                              or fading or remaining<120
+                          )
+                      ):
+                          label=(
+                              "INVALIDATION WATCH"
+                              if invalid else
+                              "EARLY EXIT WATCH"
+                              if fading or remaining<120
+                              else "PROFIT WATCH"
+                          )
+
+                          alerts.append({
+                              "rank":2,
+                              "kind":"exit",
+                              "ticker":ticker,
+                              "text":(
+                                  f"{label} | {asset}\n"
+                                  f"{ticker}\n"
+                                  f"Prior: {old_side} "
+                                  f"{old_price:.0%}\n"
+                                  f"Bid: {exit_bid:.0%}\n"
+                                  f"Hypothetical net: {net:+.0%}\n"
+                                  "No actual position."
+                              )
+                          })
+
+                  return
 
               if not signal or remaining<MIN_REMAINING:
                   return
 
-              strike = num(m.get("floor_strike"))
+              strike=num(m.get("floor_strike"))
 
               if not (
                   strike and strike>0
@@ -617,29 +834,27 @@ jobs:
 
               stats["strike"]+=1
 
-              ask,bid = (
-                  (ya,yb) if side=="YES" else (na,nb)
-              )
+              if now-old.get("last_alert",0)<360:
+                  return
+
+              b=book(ticker,side)
+
+              if not b:
+                  return
+
+              bid,ask,quantity,bid_depth=b
 
               if not MIN_ENTRY<=ask<=MAX_ENTRY:
                   return
 
-              if ask-bid>MAX_SPREAD:
+              if (
+                  ask-bid>MAX_SPREAD
+                  or quantity<MIN_DEPTH
+              ):
                   return
 
-              if now-old.get("last_alert",0)<360:
-                  return
-
-              if old_side:
-                  return
-
-              quantity = depth(ticker,side,ask)
-
-              if quantity<MIN_DEPTH:
-                  return
-
-              now = time.time()
-              remaining = closed-now
+              now=time.time()
+              remaining=closed-now
 
               if (
                   remaining<MIN_REMAINING
@@ -649,55 +864,159 @@ jobs:
 
               stats["liquid"]+=1
 
-              lower,upper = model(
+              lower,upper=model(
                   d,strike,remaining,side
               )
 
-              breakeven = ask+fee(ask)
-              edge = lower-breakeven
+              cost=ask+fee(ask)
+              edge=lower-cost
 
               if edge<MIN_EDGE:
                   return
 
-              expiry = datetime.fromtimestamp(
-                  closed,timezone.utc
-              ).strftime("%H:%M UTC")
+              alerts.append({
+                  "rank":edge,
+                  "kind":"entry",
+                  "ticker":ticker,
+                  "asset":asset,
+                  "side":side,
+                  "ask":ask,
+                  "bid":bid,
+                  "lower":lower,
+                  "upper":upper,
+                  "cost":cost,
+                  "close":closed,
+                  "signal":signal,
+                  "timestamp":now,
+                  "returns":d["returns"],
+                  "feed_time":d["timestamp"],
+                  "strike":strike,
+                  "source":d["source"],
+                  "text":(
+                      f"MODEL WATCH | {asset}\n"
+                      f"{signal}\n"
+                      f"Market: {ticker}\n"
+                      f"Side: {side}\n"
+                      f"Bid/ask: {bid:.0%}/{ask:.0%}\n"
+                      f"Depth: {quantity:.0f}\n"
+                      f"Feed: {d['source']}\n"
+                      f"Spot: {d['spot']:.6g}\n"
+                      f"Strike: {strike:.6g}\n"
+                      f"1m: {d['m1']:+.2%}\n"
+                      f"3m: {d['m3']:+.2%}\n"
+                      f"5m: {d['m5']:+.2%}\n"
+                      f"Model: {lower:.0%}-{upper:.0%}\n"
+                      f"Est. break-even: {cost:.0%}\n"
+                      f"Model difference: {edge:+.0%}\n"
+                      f"Closes: {utc(closed):%H:%M UTC}\n"
+                      "Experimental probability."
+                  )
+              })
 
-              alerts.append((
-                  edge,
-                  f"EXPERIMENTAL MODEL WATCH | {asset}\n"
-                  f"{signal}\n"
-                  f"Market: {ticker}\n"
-                  f"Side: {side}\n"
-                  f"Bid/ask: {bid:.0%}/{ask:.0%}\n"
-                  f"Displayed depth: {quantity:.0f}\n"
-                  f"Feed: {d['source']}\n"
-                  f"Spot: {d['spot']:.6g}\n"
-                  f"Strike: {strike:.6g}\n"
-                  f"1m: {d['m1']:+.2%}\n"
-                  f"3m: {d['m3']:+.2%}\n"
-                  f"5m: {d['m5']:+.2%}\n"
-                  f"Model range: {lower:.0%}-{upper:.0%}\n"
-                  f"Est. break-even: {breakeven:.0%}\n"
-                  f"Model difference: {edge:+.0%}\n"
-                  f"Expires: {expiry}\n"
-                  "Invalidation: momentum reverses.\n"
-                  "Settlement basis, exact fees and "
-                  "probability calibration unverified.",
-                  ticker,"entry",side,ask
-              ))
+          def correlation(a,b):
+              common=sorted(
+                  set(a["returns"])&set(b["returns"])
+              )
+
+              if len(common)<30:
+                  return None
+
+              x=[a["returns"][t] for t in common]
+              y=[b["returns"][t] for t in common]
+
+              try:
+                  return statistics.correlation(x,y)
+              except Exception:
+                  return None
+
+          def combo_candidates(entries):
+              found=[]
+
+              for a,b in itertools.combinations(entries,2):
+                  if a["asset"]==b["asset"]:
+                      continue
+
+                  if abs(a["close"]-b["close"])>60:
+                      continue
+
+                  rho=correlation(a,b)
+
+                  if rho is None:
+                      continue
+
+                  if abs(rho)>MAX_CORRELATION:
+                      continue
+
+                  # Frechet bounds, not independence.
+                  joint_low=max(
+                      0,a["lower"]+b["lower"]-1
+                  )
+
+                  joint_high=min(
+                      a["upper"],b["upper"]
+                  )
+
+                  both_cost=a["cost"]+b["cost"]
+
+                  basket_edge=(
+                      a["lower"]+b["lower"]-both_cost
+                  )
+
+                  found.append({
+                      "rank":basket_edge,
+                      "a":a,
+                      "b":b,
+                      "rho":rho,
+                      "joint_low":joint_low,
+                      "joint_high":joint_high,
+                      "cost":both_cost
+                  })
+
+              return sorted(
+                  found,
+                  key=lambda x:x["rank"],
+                  reverse=True
+              )
+
+          def refresh(a):
+              now=time.time()
+
+              if (
+                  a["close"]-now<MIN_REMAINING
+                  or now-a["feed_time"]>120
+              ):
+                  return False
+
+              try:
+                  b=book(a["ticker"],a["side"])
+
+                  if not b:
+                      return False
+
+                  bid,ask,quantity,_=b
+
+                  return (
+                      abs(ask-a["ask"])<0.00001
+                      and abs(bid-a["bid"])<0.00001
+                      and quantity>=MIN_DEPTH
+                      and ask-bid<=MAX_SPREAD
+                  )
+              except Exception:
+                  return False
+
+          settle_signals()
 
           try:
-              series = get(
+              series=get(
                   API+"/series","kalshi"
               ).get("series",[])
 
-              selected = set()
+              selected=set()
 
               for s in series:
-                  ticker = str(s.get("ticker",""))
+                  ticker=str(s.get("ticker",""))
 
-                  text = " ".join([
+                  text=" ".join([
                       ticker,
                       str(s.get("title","")),
                       str(s.get("frequency",""))
@@ -710,39 +1029,34 @@ jobs:
                       selected.add(ticker)
 
               stats["series"]=len(selected)
-
-              # Rotate scan order to reduce starvation.
-              ordered = sorted(selected)
+              ordered=sorted(selected)
 
               if ordered:
-                  offset = int(time.time()/360)%len(ordered)
-                  ordered = ordered[offset:]+ordered[:offset]
+                  offset=int(time.time()/360)%len(ordered)
+                  ordered=ordered[offset:]+ordered[:offset]
 
               for st in ordered:
-                  if time.monotonic()>DEADLINE:
+                  if time.monotonic()>DEADLINE-20:
                       gaps.add("Scan budget reached")
                       break
 
                   try:
-                      cursor = ""
+                      cursor=""
 
-                      while time.monotonic()<DEADLINE:
-                          params = urllib.parse.urlencode({
+                      while time.monotonic()<DEADLINE-20:
+                          params=urllib.parse.urlencode({
                               "series_ticker":st,
                               "status":"open",
                               "limit":100,
                               "cursor":cursor
                           })
 
-                          data = get(
+                          data=get(
                               API+"/markets?"+params,
                               "kalshi"
                           )
 
                           for m in data.get("markets",[]):
-                              if time.monotonic()>DEADLINE:
-                                  break
-
                               try:
                                   scan_market(m,st)
                               except Exception as e:
@@ -750,7 +1064,7 @@ jobs:
                                       st+": "+type(e).__name__
                                   )
 
-                          cursor = data.get("cursor")
+                          cursor=data.get("cursor")
 
                           if not cursor:
                               break
@@ -759,51 +1073,162 @@ jobs:
                       gaps.add(st+": "+type(e).__name__)
 
           except Exception as e:
-              gaps.add("Discovery failed: "+type(e).__name__)
+              gaps.add("Discovery: "+type(e).__name__)
 
-          alerts.sort(key=lambda a:a[0],reverse=True)
+          alerts.sort(
+              key=lambda a:a["rank"],reverse=True
+          )
 
-          chosen = alerts[:3]
+          delivered=[]
+          entries=[]
 
-          if chosen:
+          for a in alerts:
+              if len(delivered)>=3:
+                  break
+
+              if a["kind"]=="entry":
+                  if not refresh(a):
+                      continue
+
+              elif a["kind"]=="exit":
+                  if time.monotonic()>DEADLINE:
+                      continue
+
               send(
-                  "DOOM6 V2.1 | INTELLIGENCE WATCH\n\n"
-                  +"\n\n".join(a[1] for a in chosen)
-                  +"\n\nExperimental only. No validated edge."
+                  "DOOM6 V3 | INTELLIGENCE WATCH\n\n"
+                  +a["text"]
+                  +"\n\nFees and settlement basis unverified."
+                  +"\nNo automated trades."
               )
 
-              for _,_,ticker,kind,side,ask in chosen:
-                  record = history[ticker]
+              delivered.append(a)
+              record=history[a["ticker"]]
 
-                  if kind=="entry":
-                      record["watch_side"]=side
-                      record["watch_price"]=ask
-                      record["last_alert"]=time.time()
-                  else:
-                      record["watch_side"]=None
-                      record["watch_price"]=None
+              if a["kind"]=="entry":
+                  sid=(
+                      a["ticker"]+"-"+a["side"]
+                      +"-"+str(int(time.time()))
+                  )
 
-          history = {
+                  record["watch_side"]=a["side"]
+                  record["watch_price"]=a["ask"]
+                  record["last_alert"]=time.time()
+                  record["signal_id"]=sid
+
+                  signals[sid]={
+                      k:v for k,v in a.items()
+                      if k not in ("returns","text")
+                  }
+
+                  signals[sid]["sent_at"]=time.time()
+                  a["signal_id"]=sid
+                  entries.append(a)
+
+              else:
+                  sid=record.get("signal_id")
+
+                  if sid in signals:
+                      signals[sid]["exit_watch_at"]=time.time()
+
+                  record["watch_side"]=None
+                  record["watch_price"]=None
+
+              save(HISTORY,history)
+              save(SIGNALS,signals)
+
+          pairs=combo_candidates(entries)
+
+          for pair in pairs[:1]:
+              a,b=pair["a"],pair["b"]
+
+              if not refresh(a) or not refresh(b):
+                  continue
+
+              send(
+                  "DOOM6 V3 | TWO-MARKET WATCH\n\n"
+                  f"{a['asset']} {a['side']}\n"
+                  f"{a['ticker']}\n"
+                  f"Ask: {a['ask']:.0%}\n\n"
+                  f"{b['asset']} {b['side']}\n"
+                  f"{b['ticker']}\n"
+                  f"Ask: {b['ask']:.0%}\n\n"
+                  f"Return correlation: {pair['rho']:+.2f}\n"
+                  f"Both-win model bounds: "
+                  f"{pair['joint_low']:.0%}-"
+                  f"{pair['joint_high']:.0%}\n"
+                  f"Combined estimated cost: "
+                  f"${pair['cost']:.2f}\n"
+                  "Two separate $1 contracts.\n"
+                  "Not a quoted parlay.\n"
+                  "Correlation does not prove independence.\n"
+                  "Experimental only."
+              )
+
+              cid=a["signal_id"]+"|"+b["signal_id"]
+
+              combos[cid]={
+                  "time":time.time(),
+                  "legs":[
+                      a["signal_id"],b["signal_id"]
+                  ],
+                  "rho":pair["rho"],
+                  "joint_low":pair["joint_low"],
+                  "joint_high":pair["joint_high"],
+                  "cost":pair["cost"]
+              }
+
+              stats["combos"]+=1
+              save(COMBOS,combos)
+
+          for c in combos.values():
+              legs=[
+                  signals.get(s,{})
+                  for s in c["legs"]
+              ]
+
+              if all(x.get("result") for x in legs):
+                  c["both_win"]=all(
+                      x["win"] for x in legs
+                  )
+
+                  c["net"]=sum(
+                      x["net"] for x in legs
+                  )
+
+          cutoff=time.time()-7*86400
+
+          history={
               k:v for k,v in history.items()
-              if v.get("time",0)>time.time()-7*86400
+              if v.get("time",0)>cutoff
+          }
+
+          observations={
+              k:v for k,v in observations.items()
+              if v.get("time",0)>cutoff
           }
 
           save(HISTORY,history)
+          save(OBSERVATIONS,observations)
+          save(SIGNALS,signals)
+          save(COMBOS,combos)
 
-          stamp = datetime.now(timezone.utc).strftime(
-              "%Y-%m-%d %H:%M UTC"
-          )
+          stamp=utc().strftime("%Y-%m-%d %H:%M UTC")
 
-          report = (
-              "DOOM6 V2.1 | SYSTEM HEALTH\n"
+          report=(
+              "DOOM6 V3 | SYSTEM HEALTH\n"
               +stamp+"\n\n"
               f"Series discovered: {stats['series']}\n"
               f"Contracts scanned: {stats['scanned']}\n"
               f"Fresh feed checks: {stats['fresh']}\n"
               f"Strike checks passed: {stats['strike']}\n"
               f"Liquidity checks passed: {stats['liquid']}\n"
-              f"Alerts delivered: {len(chosen)}\n"
+              f"Fakeout patterns: {stats['fakeouts']}\n"
+              f"Early patterns: {stats['early']}\n"
+              f"Alerts delivered: {len(delivered)}\n"
+              f"Combo alerts: {stats['combos']}\n"
+              f"New settlements: {stats['settled']}\n"
               f"History records: {len(history)}\n"
+              f"Observations: {len(observations)}\n"
               f"Coverage gaps: {len(gaps)}\n"
               f"FX/commodity key: "
               f"{'configured' if KEY else 'missing'}\n"
@@ -814,7 +1239,7 @@ jobs:
           print("Coverage details:",sorted(gaps))
           print("Request diagnostics:",errors)
 
-          manual = os.environ.get("EVENT")=="workflow_dispatch"
+          manual=os.environ.get("EVENT")=="workflow_dispatch"
 
           if (
               manual
@@ -824,11 +1249,62 @@ jobs:
               health["last_report"]=time.time()
               save(HEALTH,health)
 
+          today=utc().strftime("%Y-%m-%d")
+
+          if health.get("daily_report")!=today:
+              cutoff=time.time()-86400
+
+              settled=[
+                  s for s in signals.values()
+                  if s.get("result")
+                  and s.get("settled_at",0)>=cutoff
+              ]
+
+              wins=sum(
+                  1 for s in settled if s.get("win")
+              )
+
+              total=len(settled)
+              losses=total-wins
+
+              pending=sum(
+                  1 for s in signals.values()
+                  if not s.get("result")
+              )
+
+              net=sum(
+                  s.get("net",0) for s in settled
+              )
+
+              accuracy=(
+                  f"{wins/total:.1%}"
+                  if total else "Insufficient data"
+              )
+
+              daily=(
+                  "DOOM6 V3 | DAILY PERFORMANCE\n"
+                  +stamp+"\n\n"
+                  f"Settled watches (24h): {total}\n"
+                  f"Wins: {wins}\n"
+                  f"Losses: {losses}\n"
+                  f"Accuracy: {accuracy}\n"
+                  f"Hypothetical net: ${net:+.2f}\n"
+                  f"Unresolved watches: {pending}\n"
+                  f"Tracked combos: {len(combos)}\n\n"
+                  "Assumes one contract per watch.\n"
+                  "Estimated fees; no actual fills.\n"
+                  "Hold-to-settlement results."
+              )
+
+              send(daily)
+              health["daily_report"]=today
+              save(HEALTH,health)
+
           PY
 
-      - name: Save history
+      - name: Save intelligence history
         if: always()
         uses: actions/cache/save@v4
         with:
           path: .doom6
-          key: doom6-v21-${{ github.run_id }}
+          key: doom6-v3-${{ github.run_id }}
