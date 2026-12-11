@@ -7,12 +7,33 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - name: Send Telegram message
+      - name: Diagnose Telegram
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          curl --fail --silent --output /dev/null \
-            -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
-            --data-urlencode "chat_id=${CHAT_ID}" \
-            --data-urlencode "text=DOOM6 ONLINE - Telegram connected successfully"
+          python3 - <<'PY'
+          import os, json, urllib.request, urllib.parse
+          import urllib.error
+
+          token = os.environ["BOT_TOKEN"].strip()
+          chat = os.environ["CHAT_ID"].strip()
+          base = "https://api.telegram.org/bot" + token
+
+          try:
+              with urllib.request.urlopen(base + "/getMe") as r:
+                  bot = json.load(r)["result"]
+                  print("Bot username:", bot["username"])
+
+              data = urllib.parse.urlencode({
+                  "chat_id": chat,
+                  "text": "DOOM6 ONLINE"
+              }).encode()
+
+              urllib.request.urlopen(base + "/sendMessage", data)
+              print("SUCCESS")
+          except urllib.error.HTTPError as e:
+              print("Telegram error:", e.code)
+              print(json.load(e).get("description"))
+              raise SystemExit(1)
+          PY
