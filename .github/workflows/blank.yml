@@ -1,14 +1,241 @@
 
-          def predict_direction(asset, d):
+name: DOOM6 V7 Auto Predictive AI
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doom6-v2
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+
+    steps:
+      - name: Load original scanner
+        uses: actions/checkout@v4
+        with:
+          ref: 4ec80e363da9f4f47281cd9ddc4f65632050516d
+          persist-credentials: false
+
+      - name: Restore intelligence
+        uses: actions/cache/restore@v4
+        with:
+          path: .doom6
+          key: doom6-v7-${{ github.run_id }}
+          restore-keys: |
+            doom6-v7-
+            doom6-v6-
+            doom6-v4-
+            doom6-v3-
+            doom6-v21-
+            doom6-v2-
+
+      - name: Automatic predictive intelligence
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DATA_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          mkdir -p .doom6
+
+          python3 - <<'PY'
+          import os
+          import json
+          import time
+          import textwrap
+          import urllib.request
+          from pathlib import Path
+
+          token = os.environ["BOT_TOKEN"].strip()
+          chat = os.environ["CHAT_ID"].strip()
+
+          if not token or not chat:
+              raise RuntimeError("Missing Telegram configuration")
+
+          base = "https://api.telegram.org/bot" + token
+
+          def telegram(method, data):
+              try:
+                  req = urllib.request.Request(
+                      base + "/" + method,
+                      data=json.dumps(data).encode(),
+                      headers={
+                          "Content-Type": "application/json"
+                      }
+                  )
+                  with urllib.request.urlopen(
+                      req, timeout=15
+                  ) as response:
+                      result = json.load(response)
+
+                  if not result.get("ok"):
+                      raise RuntimeError()
+
+                  return result["result"]
+
+              except Exception:
+                  raise RuntimeError(
+                      "Telegram request failed"
+                  ) from None
+
+          def send(message):
+              telegram("sendMessage", {
+                  "chat_id": chat,
+                  "text": message[:3900]
+              })
+
+          state = Path(".doom6/telegram.json")
+
+          try:
+              saved = json.loads(state.read_text())
+          except Exception:
+              saved = {"offset": 0}
+
+          offset = saved.get("offset", 0)
+          commands = []
+
+          updates = telegram("getUpdates", {
+              "offset": offset,
+              "timeout": 0,
+              "allowed_updates": ["message"],
+              "limit": 20
+          })
+
+          for update in updates:
+              message = update.get("message", {})
+
+              if str(message.get("chat", {}).get("id")) != chat:
+                  offset = update["update_id"] + 1
+                  continue
+
+              text = message.get("text", "").strip().lower()
+
+              if not text:
+                  offset = update["update_id"] + 1
+                  continue
+
+              if time.time() - message.get("date", 0) > 900:
+                  offset = update["update_id"] + 1
+                  continue
+
+              if text in ("/start", "/help"):
+                  send(
+                      "DOOM6 V7 | AUTO AI ONLINE\n\n"
+                      "Automatic directional monitoring enabled.\n\n"
+                      "/predict - Directional forecasts\n"
+                      "/updown - UP/DOWN rankings\n"
+                      "/btc - Bitcoin\n"
+                      "/eth - Ethereum\n"
+                      "/sol - Solana\n"
+                      "/xrp - XRP\n"
+                      "/doge - Dogecoin\n"
+                      "/gold - Gold\n"
+                      "/silver - Silver\n"
+                      "/oil - WTI\n"
+                      "/flip - Direction changes\n"
+                      "/best - Entry watches\n"
+                      "/scan - Entry watches\n"
+                      "/combo - Two-market watches\n"
+                      "/early - Early patterns\n"
+                      "/fakeout - Failed breakouts\n"
+                      "/exit - Exit watches\n"
+                      "/status - System health\n"
+                      "/gaps - Coverage gaps\n"
+                      "/accuracy - Forecast evaluation\n"
+                      "/performance - Entry-watch results\n\n"
+                      "Experimental model. No automated trades."
+                  )
+              else:
+                  if len(commands) >= 5:
+                      break
+
+                  commands.append(text[:150])
+
+              offset = update["update_id"] + 1
+
+          source = Path(
+              ".github/workflows/blank.yml"
+          ).read_text()
+
+          block = source.split(
+              "        run: |\n", 1
+          )[1].split(
+              "\n      - name: Save intelligence history",
+              1
+          )[0]
+
+          script = textwrap.dedent(block)
+
+          if "DOOM6 V3 | SYSTEM HEALTH" not in script:
+              raise RuntimeError("Original scanner not found")
+
+          hook = r'''
+          import math
+
+          AUTO_THRESHOLD = 0.70
+          FLIP_THRESHOLD = 0.65
+          ALERT_COOLDOWN = 900
+          MAX_AUTO_ALERTS = 3
+
+          FORECAST_STATE = ".doom6/v7_predictions.json"
+          FORECAST_LOG = ".doom6/v7_forecast_log.json"
+
+          previous = load(FORECAST_STATE)
+          ledger = load(FORECAST_LOG)
+
+          if not isinstance(previous, dict):
+              previous = {}
+
+          if not isinstance(ledger, dict):
+              ledger = {}
+
+          predictions = {}
+          automatic = []
+          flips = []
+
+          requests = json.loads(
+              os.environ.get("DOOM6_REQUESTS", "[]")
+          )
+
+          aliases = {
+              "/btc": "BTC",
+              "/eth": "ETH",
+              "/sol": "SOL",
+              "/xrp": "XRP",
+              "/doge": "DOGE",
+              "/gold": "GOLD",
+              "/silver": "SILVER",
+              "/oil": "WTI"
+          }
+
+          for asset in ("BTC", "ETH", "SOL"):
+              underlying(asset)
+
+          for question in requests:
+              if question in aliases:
+                  underlying(aliases[question])
+
+          def forecast(asset, d):
               if not d:
                   return None
 
-              if time.time() - d["timestamp"] > 120:
+              age = time.time() - d["timestamp"]
+
+              if not 0 <= age <= 120:
                   return None
 
               sigma = d["sigma"]
 
-              if sigma <= 0:
+              if not math.isfinite(sigma) or sigma <= 0:
                   return None
 
               drift = 0.25 * (
@@ -17,97 +244,435 @@
                   + 0.20 * math.log1p(d["m5"]) / 5
               )
 
-              probability = cdf(
+              p = cdf(
                   drift * math.sqrt(15) / sigma
               )
 
-              probability = max(
-                  0.05, min(0.95, probability)
-              )
+              p = max(0.05, min(0.95, p))
 
               direction = "NEUTRAL"
 
-              if probability >= 0.55:
+              if p >= 0.55:
                   direction = "UP"
-              elif probability <= 0.45:
+              elif p <= 0.45:
                   direction = "DOWN"
 
               signal, side = pattern(d)
 
+              aligned = (
+                  d["m1"] > 0
+                  and d["m3"] > 0
+                  and d["m5"] > 0
+              ) or (
+                  d["m1"] < 0
+                  and d["m3"] < 0
+                  and d["m5"] < 0
+              )
+
               return {
                   "asset": asset,
                   "direction": direction,
-                  "up": probability,
-                  "down": 1 - probability,
+                  "up": p,
+                  "down": 1-p,
+                  "confidence": max(p, 1-p),
                   "price": d["spot"],
-                  "source": d["source"],
                   "timestamp": d["timestamp"],
+                  "target": d["timestamp"] + 900,
+                  "source": d["source"],
                   "m1": d["m1"],
                   "m3": d["m3"],
                   "m5": d["m5"],
+                  "sigma": sigma,
+                  "aligned": aligned,
                   "pattern": signal or "NONE"
               }
 
-          def prediction_report(asset=None):
-              predictions = []
-
-              if asset:
-                  underlying(asset)
-
-              for symbol, data in feeds.items():
-                  if asset and symbol != asset:
-                      continue
-
-                  prediction = predict_direction(
-                      symbol, data
-                  )
-
-                  if prediction:
-                      predictions.append(prediction)
-
-              predictions.sort(
-                  key=lambda p: abs(p["up"] - 0.5),
-                  reverse=True
+          def render(p):
+              arrow = (
+                  "⬆️" if p["direction"] == "UP"
+                  else "⬇️" if p["direction"] == "DOWN"
+                  else "⚪"
               )
 
-              if not predictions:
-                  return (
-                      "DOOM6 V6 | NO FORECAST\n"
-                      "No fresh underlying data verified."
+              return (
+                  f"{arrow} {p['asset']} | {p['direction']}\n"
+                  f"Model UP: {p['up']:.0%}\n"
+                  f"Model DOWN: {p['down']:.0%}\n"
+                  f"Reference: {p['price']:.8g}\n"
+                  f"1m: {p['m1']:+.2%}\n"
+                  f"3m: {p['m3']:+.2%}\n"
+                  f"5m: {p['m5']:+.2%}\n"
+                  f"Pattern: {p['pattern']}\n"
+                  f"Feed: {p['source']}\n"
+                  "Reference time: "
+                  + utc(p["timestamp"]).strftime(
+                      "%H:%M:%S UTC"
+                  )
+                  + "\nForecast target: "
+                  + utc(p["target"]).strftime(
+                      "%H:%M:%S UTC"
+                  )
+              )
+
+          # Evaluate earlier predictions using matching
+          # provider candle history, not current spot.
+
+          for key, old in list(ledger.items()):
+              if old.get("outcome") is not None:
+                  continue
+
+              if time.time() < old["target"]:
+                  continue
+
+              d = feeds.get(old["asset"])
+
+              if not d:
+                  continue
+
+              if d["source"] != old["source"]:
+                  continue
+
+              elapsed = d["timestamp"] - old["target"]
+
+              if elapsed < 0 or elapsed % 60 != 0:
+                  continue
+
+              index = int(elapsed / 60)
+
+              if index >= len(d["closes"]):
+                  continue
+
+              actual = d["closes"][-1-index]
+
+              old["actual_price"] = actual
+
+              if actual > old["price"]:
+                  old["outcome"] = "UP"
+              elif actual < old["price"]:
+                  old["outcome"] = "DOWN"
+              else:
+                  old["outcome"] = "FLAT"
+
+              old["correct"] = (
+                  old["outcome"] == old["direction"]
+              )
+
+          # Produce fresh forecasts and compare prior direction.
+
+          for asset, d in list(feeds.items()):
+              p = forecast(asset, d)
+
+              if not p:
+                  continue
+
+              predictions[asset] = p
+
+              old = previous.get(asset, {})
+
+              elapsed = (
+                  p["timestamp"]
+                  - old.get("timestamp", 0)
+              )
+
+              reversal = (
+                  0 < elapsed <= 900
+                  and old.get("source") == p["source"]
+                  and old.get("direction") in ("UP", "DOWN")
+                  and p["direction"] in ("UP", "DOWN")
+                  and old["direction"] != p["direction"]
+                  and p["confidence"] >= FLIP_THRESHOLD
+                  and old.get("confidence", 0) >= FLIP_THRESHOLD
+              )
+
+              p["last_alert"] = old.get("last_alert", 0)
+
+              if reversal:
+                  flips.append(
+                      f"{asset}: {old['direction']} "
+                      f"TO {p['direction']}\n"
+                      + render(p)
                   )
 
-              lines = [
-                  "DOOM6 V6 | PREDICTIVE AI",
-                  utc().strftime(
-                      "%Y-%m-%d %H:%M:%S UTC"
-                  ),
-                  ""
-              ]
+              eligible = (
+                  p["direction"] != "NEUTRAL"
+                  and p["confidence"] >= AUTO_THRESHOLD
+                  and p["aligned"]
+                  and time.time() - p["last_alert"] >= ALERT_COOLDOWN
+              )
 
-              for p in predictions[:5]:
-                  lines.extend([
-                      f"{p['asset']} | {p['direction']}",
-                      f"UP: {p['up']:.0%}",
-                      f"DOWN: {p['down']:.0%}",
-                      f"Price: {p['price']:.8g}",
-                      f"1m: {p['m1']:+.2%}",
-                      f"3m: {p['m3']:+.2%}",
-                      f"5m: {p['m5']:+.2%}",
-                      f"Pattern: {p['pattern']}",
-                      f"Source: {p['source']}",
-                      "Feed time: " + utc(
-                          p["timestamp"]
-                      ).strftime("%H:%M:%S UTC"),
-                      ""
-                  ])
+              if eligible or reversal:
+                  automatic.append((p, reversal))
 
-              lines.extend([
-                  "Horizon: 15 minutes from feed time.",
-                  "Experimental uncalibrated forecast.",
-                  "Not contract settlement probability.",
-                  "Entry price and liquidity unverified.",
-                  "No automated trades."
-              ])
+              previous[asset] = p
 
-              return "\n".join(lines)
+              if p["direction"] != "NEUTRAL":
+                  key = (
+                      asset + "-"
+                      + str(p["timestamp"])
+                      + "-" + p["source"]
+                  )
 
+                  if key not in ledger:
+                      ledger[key] = dict(p)
+
+          # Automatically deliver strongest fresh forecasts.
+
+          automatic.sort(
+              key=lambda item: (
+                  item[1], item[0]["confidence"]
+              ),
+              reverse=True
+          )
+
+          auto_sent = 0
+
+          for p, reversal in automatic[:MAX_AUTO_ALERTS]:
+              if time.time() - p["timestamp"] > 120:
+                  continue
+
+              heading = (
+                  "DOOM6 V7 | DIRECTION FLIP"
+                  if reversal
+                  else "DOOM6 V7 | AUTO PREDICTION"
+              )
+
+              send(
+                  heading + "\n\n"
+                  + render(p)
+                  + "\n\nRisk: momentum may reverse."
+                  + "\nInvalidation: opposing fresh momentum."
+                  + "\nExperimental, uncalibrated model."
+                  + "\nUnderlying forecast, not settlement odds."
+                  + "\nNo verified entry quote."
+                  + "\nNo automated trades."
+              )
+
+              p["last_alert"] = time.time()
+              previous[p["asset"]] = p
+              auto_sent += 1
+
+          cutoff = time.time() - 7*86400
+
+          previous = {
+              k: v for k, v in previous.items()
+              if v.get("timestamp", 0) > cutoff
+          }
+
+          ledger = {
+              k: v for k, v in ledger.items()
+              if v.get("timestamp", 0) > cutoff
+          }
+
+          save(FORECAST_STATE, previous)
+          save(FORECAST_LOG, ledger)
+
+          # Interactive Telegram commands.
+
+          for question in requests:
+              q = question.lower().strip()
+              results = []
+
+              if q in ("/predict", "/updown") or q in aliases:
+                  ranked = sorted(
+                      predictions.values(),
+                      key=lambda p: p["confidence"],
+                      reverse=True
+                  )
+
+                  for p in ranked:
+                      if q in aliases and p["asset"] != aliases[q]:
+                          continue
+
+                      if time.time() - p["timestamp"] > 120:
+                          continue
+
+                      results.append(render(p))
+
+                      if len(results) >= 5:
+                          break
+
+                  if results:
+                      results.append(
+                          "Experimental 15-minute price forecasts.\n"
+                          "Not contract settlement probabilities."
+                      )
+
+              elif q == "/flip":
+                  results.extend(flips[:5])
+
+              elif q == "/status":
+                  results.append(
+                      report
+                      + f"\nV7 forecasts: {len(predictions)}"
+                      + f"\nAutomatic alerts: {auto_sent}"
+                      + f"\nDirection flips: {len(flips)}"
+                  )
+
+              elif q == "/gaps":
+                  results.extend(sorted(gaps)[:20])
+
+              elif q == "/accuracy":
+                  evaluated = [
+                      p for p in ledger.values()
+                      if p.get("outcome") in ("UP", "DOWN")
+                  ]
+
+                  wins = sum(
+                      1 for p in evaluated
+                      if p.get("correct")
+                  )
+
+                  total = len(evaluated)
+
+                  accuracy = (
+                      f"{wins/total:.1%}"
+                      if total else "Insufficient data"
+                  )
+
+                  results.append(
+                      f"Evaluated forecasts: {total}\n"
+                      f"Correct: {wins}\n"
+                      f"Incorrect: {total-wins}\n"
+                      f"Directional accuracy: {accuracy}\n"
+                      "Rolling seven-day sample.\n"
+                      "Excludes unresolved and flat outcomes.\n"
+                      "Not evidence of profitability."
+                  )
+
+              elif q == "/performance":
+                  settled = [
+                      s for s in signals.values()
+                      if s.get("result")
+                  ]
+
+                  wins = sum(
+                      1 for s in settled if s.get("win")
+                  )
+
+                  results.append(
+                      f"Settled entry watches: {len(settled)}\n"
+                      f"Wins: {wins}\n"
+                      f"Losses: {len(settled)-wins}\n"
+                      "Hypothetical results only."
+                  )
+
+              elif q == "/combo":
+                  eligible = [
+                      a for a in alerts
+                      if a["kind"] == "entry"
+                  ]
+
+                  for pair in combo_candidates(eligible):
+                      a, b = pair["a"], pair["b"]
+
+                      if not refresh(a) or not refresh(b):
+                          continue
+
+                      results.append(
+                          a["text"] + "\n\n"
+                          + b["text"]
+                          + f"\nCorrelation: {pair['rho']:+.2f}"
+                          + f"\nBoth-win bounds: "
+                          + f"{pair['joint_low']:.0%}-"
+                          + f"{pair['joint_high']:.0%}"
+                          + "\nSeparate contracts."
+                      )
+
+                      break
+
+              elif q in (
+                  "/best", "/scan", "/early",
+                  "/fakeout", "/exit"
+              ):
+                  for a in alerts:
+                      detail = a["text"].lower()
+
+                      if q == "/early" and "early" not in detail:
+                          continue
+
+                      if q == "/fakeout" and not any(
+                          x in detail for x in ("failed", "fakeout")
+                      ):
+                          continue
+
+                      if q == "/exit":
+                          if a["kind"] != "exit":
+                              continue
+
+                          results.append(
+                              a["text"]
+                              + "\nExit quote not reverified."
+                          )
+
+                      elif a["kind"] == "entry" and refresh(a):
+                          results.append(a["text"])
+
+                      if len(results) >= 2:
+                          break
+
+              else:
+                  results.append("Unknown command. Send /help.")
+
+              if not results:
+                  results.append(
+                      "NO QUALIFYING FRESH SIGNAL\n"
+                      f"Contracts scanned: {stats['scanned']}\n"
+                      f"Fresh feeds: {stats['fresh']}\n"
+                      f"Strike checks: {stats['strike']}\n"
+                      f"Liquidity checks: {stats['liquid']}\n"
+                      f"Coverage gaps: {len(gaps)}"
+                  )
+
+              send(
+                  "DOOM6 V7 | INTELLIGENCE\n"
+                  + utc().strftime("%Y-%m-%d %H:%M:%S UTC")
+                  + "\n\n"
+                  + "\n\n".join(results)[:3300]
+                  + "\n\nRecheck before acting."
+                  + "\nNo automated trades."
+              )
+
+          print("V7 forecasts:", len(predictions))
+          print("V7 automatic alerts:", auto_sent)
+          print("V7 flips:", len(flips))
+          '''
+
+          boundary = "\nPY\n"
+
+          if boundary not in script:
+              raise RuntimeError("Scanner boundary missing")
+
+          script = script.replace(
+              boundary,
+              "\n" + textwrap.dedent(hook) + "\nPY\n",
+              1
+          )
+
+          script = script.replace(
+              "DOOM6 V3 |",
+              "DOOM6 V7 |"
+          )
+
+          Path("/tmp/doom6-v7.sh").write_text(script)
+
+          Path("/tmp/doom6-requests.json").write_text(
+              json.dumps(commands)
+          )
+
+          Path("/tmp/doom6-offset.json").write_text(
+              json.dumps({"offset": offset})
+          )
+          PY
+
+          export DOOM6_REQUESTS="$(cat /tmp/doom6-requests.json)"
+
+          bash /tmp/doom6-v7.sh
+
+          cp /tmp/doom6-offset.json .doom6/telegram.json
+
+      - name: Save intelligence history
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .doom6
+          key: doom6-v7-${{ github.run_id }}
