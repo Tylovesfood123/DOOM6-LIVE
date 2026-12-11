@@ -1,0 +1,47 @@
+name: DOOM6 Telegram Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test Telegram connection
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import urllib.request
+          import urllib.parse
+
+          token = os.environ["BOT_TOKEN"]
+          base = f"https://api.telegram.org/bot{token}/"
+
+          with urllib.request.urlopen(base + "getUpdates") as r:
+              data = json.load(r)
+
+          chats = {
+              u["message"]["chat"]["id"]
+              for u in data["result"]
+              if "message" in u
+              and u["message"]["chat"]["type"] == "private"
+          }
+
+          if len(chats) != 1:
+              raise SystemExit("Expected one private chat. Check your bot messages.")
+
+          chat = chats.pop()
+          payload = urllib.parse.urlencode({
+              "chat_id": chat,
+              "text": "DOOM6 ONLINE: Telegram connection successful."
+          }).encode()
+
+          urllib.request.urlopen(base + "sendMessage", payload)
+          print("Telegram test successful.")
+          PY
