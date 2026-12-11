@@ -1,4 +1,4 @@
-name: DOOM6 LIVE Scanner
+name: DOOM6 V2 Intelligence Scanner
 
 on:
   schedule:
@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: doom6-scanner
+  group: doom6-v2
   cancel-in-progress: false
 
 jobs:
@@ -18,16 +18,28 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - name: Run DOOM6 Scanner
+      - name: Restore market history
+        uses: actions/cache/restore@v4
+        with:
+          path: .doom6
+          key: doom6-v2-${{ github.run_id }}
+          restore-keys: |
+            doom6-v2-
+
+      - name: Run DOOM6 V2
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-
         run: |
+          mkdir -p .doom6
+
           python3 - <<'PY'
           import os
           import json
+          import math
           import re
+          import statistics
+          import time
           import urllib.request
           import urllib.parse
           from datetime import datetime, timezone
@@ -36,98 +48,192 @@ jobs:
           TOKEN = os.environ["BOT_TOKEN"].strip()
           CHAT = os.environ["CHAT_ID"].strip()
 
+          HISTORY = ".doom6/history.json"
+          START = time.time()
+          MAX_SPREAD = 0.04
+          MIN_DEPTH = 10
+          MIN_REMAINING = 180
+          MAX_ENTRY = 0.80
+          MIN_ENTRY = 0.20
+          MIN_MODEL_EDGE = 0.08
+
+          SYMBOLS = [
+              "BTC", "ETH", "SOL", "XRP", "DOGE",
+              "BNB", "HYPE", "NEAR", "ZEC", "ADA",
+              "AVAX", "LINK", "LTC", "BCH", "DOT",
+              "SUI", "TRX", "XLM", "UNI", "AAVE"
+          ]
+
           def get(url):
               req = urllib.request.Request(
-                  url, headers={"User-Agent": "DOOM6/1.0"}
+                  url, headers={"User-Agent": "DOOM6-V2"}
               )
-              with urllib.request.urlopen(req, timeout=15) as r:
-                  return json.load(r)
+              with urllib.request.urlopen(
+                  req, timeout=8
+              ) as response:
+                  return json.load(response)
 
           def send(message):
-              data = urllib.parse.urlencode({
+              payload = urllib.parse.urlencode({
                   "chat_id": CHAT,
                   "text": message
               }).encode()
+
               url = (
                   "https://api.telegram.org/bot"
                   + TOKEN + "/sendMessage"
               )
+
               try:
                   with urllib.request.urlopen(
-                      url, data, timeout=15
-                  ) as r:
-                      return json.load(r)
+                      url, payload, timeout=15
+                  ) as response:
+                      result = json.load(response)
+
+                  if not result.get("ok"):
+                      raise ValueError()
+
               except Exception:
                   raise SystemExit("Telegram delivery failed.")
 
-          def number(value):
+          def num(value):
               try:
-                  return float(value)
+                  x = float(value)
+                  return x if math.isfinite(x) else None
               except (TypeError, ValueError):
                   return None
 
-          def price(market, key):
-              value = number(market.get(key + "_dollars"))
-              if value is not None:
-                  return value
-              value = number(market.get(key))
-              return value / 100 if value is not None else None
+          def price(m, key):
+              x = num(m.get(key + "_dollars"))
+              if x is not None:
+                  return x
+
+              x = num(m.get(key))
+              return x / 100 if x is not None else None
 
           def dt(value):
               return datetime.fromisoformat(
                   value.replace("Z", "+00:00")
+              ).timestamp()
+
+          def fee(p):
+              # Illustrative standard taker fee for one contract.
+              # Series-specific fees are not verified.
+              return math.ceil(
+                  100 * 0.07 * p * (1-p)
+              ) / 100
+
+          def cdf(x):
+              return 0.5 * (
+                  1 + math.erf(x / math.sqrt(2))
               )
 
-          def momentum(symbol):
+          try:
+              with open(HISTORY) as f:
+                  history = json.load(f)
+          except Exception:
+              history = {}
+
+          alerts = []
+          gaps = set()
+          cache = {}
+          scanned = 0
+          eligible = 0
+
+          def candles(symbol):
               url = (
                   "https://api.exchange.coinbase.com/products/"
                   + symbol + "-USD/candles?granularity=60"
               )
-              rows = sorted(get(url), key=lambda x: x[0])
-              now = datetime.now(timezone.utc).timestamp()
+
+              rows = sorted(get(url), key=lambda r: r[0])
+              now = time.time()
+
               rows = [
-                  r for r in rows
-                  if r[0] + 60 <= now
-              ]
-              if len(rows) < 7:
+                  r for r in rows if r[0] + 60 <= now
+              ][-61:]
+
+              if len(rows) < 31:
                   return None
-              rows = rows[-7:]
-              if now - rows[-1][0] - 60 > 120:
+
+              if now - rows[-1][0] - 60 > 90:
                   return None
+
               if any(
                   b[0] - a[0] != 60
                   for a, b in zip(rows, rows[1:])
               ):
                   return None
+
               closes = [float(r[4]) for r in rows]
+
               if min(closes) <= 0:
                   return None
-              previous = closes[-4] / closes[-7] - 1
-              recent = closes[-1] / closes[-4] - 1
-              return previous, recent
 
-          now = datetime.now(timezone.utc)
-          alerts = []
-          gaps = []
-          scanned = 0
-          cache = {}
+              returns = [
+                  math.log(b/a)
+                  for a, b in zip(closes, closes[1:])
+              ]
 
-          symbols = [
-              "BTC", "ETH", "SOL", "XRP", "DOGE",
-              "BNB", "HYPE", "NEAR", "ZEC",
-              "ADA", "AVAX", "LINK", "LTC", "BCH"
-          ]
+              sigma = statistics.stdev(returns)
 
-          try:
-              series = get(API + "/series").get("series", [])
-          except Exception:
-              raise SystemExit("Kalshi discovery unavailable.")
+              if sigma <= 0:
+                  return None
+
+              return {
+                  "spot": closes[-1],
+                  "m1": closes[-1]/closes[-2]-1,
+                  "m3": closes[-1]/closes[-4]-1,
+                  "m5": closes[-1]/closes[-6]-1,
+                  "prior3": closes[-4]/closes[-7]-1,
+                  "sigma": sigma,
+                  "high": max(closes[-11:-1]),
+                  "low": min(closes[-11:-1])
+              }
+
+          def book_depth(ticker, side, ask):
+              url = API + "/markets/" + ticker + "/orderbook"
+              data = get(url)
+
+              book = data.get("orderbook_fp")
+
+              if book:
+                  opposite = (
+                      "no_dollars" if side == "YES"
+                      else "yes_dollars"
+                  )
+                  rows = book.get(opposite) or []
+                  divisor = 1
+              else:
+                  book = data.get("orderbook") or {}
+                  opposite = "no" if side == "YES" else "yes"
+                  rows = book.get(opposite) or []
+                  divisor = 100
+
+              depth = 0
+
+              for row in rows:
+                  p = num(row[0])
+                  size = num(row[1])
+
+                  if p is None or size is None:
+                      continue
+
+                  implied_ask = 1 - p/divisor
+
+                  if abs(implied_ask-ask) < 0.00001:
+                      depth += size
+
+              return depth
+
+          series = get(API + "/series").get("series", [])
 
           selected = []
 
           for s in series:
               ticker = str(s.get("ticker", ""))
-              description = " ".join([
+
+              text = " ".join([
                   ticker,
                   str(s.get("title", "")),
                   str(s.get("frequency", ""))
@@ -135,45 +241,41 @@ jobs:
 
               if re.search(
                   r"15m|15[\s-]*min|fifteen[\s_-]*min",
-                  description
+                  text
               ):
                   selected.append(ticker)
 
           print("Discovered series:", len(selected))
 
-          for series_ticker in selected:
+          for st in sorted(set(selected)):
+              if time.time() - START > 200:
+                  gaps.add("Scan time limit")
+                  break
+
               try:
                   cursor = ""
+
                   while True:
                       params = urllib.parse.urlencode({
-                          "series_ticker": series_ticker,
+                          "series_ticker": st,
                           "status": "open",
                           "limit": 100,
                           "cursor": cursor
                       })
+
                       response = get(API + "/markets?" + params)
 
                       for m in response.get("markets", []):
                           try:
+                              now = time.time()
                               opened = dt(m["open_time"])
                               closed = dt(m["close_time"])
-                              current = datetime.now(timezone.utc)
+                              remaining = closed-now
 
-                              duration = (
-                                  closed - opened
-                              ).total_seconds()
-
-                              remaining = (
-                                  closed - current
-                              ).total_seconds()
-
-                              if not 840 <= duration <= 960:
+                              if not 840 <= closed-opened <= 960:
                                   continue
 
-                              if not opened <= current < closed:
-                                  continue
-
-                              if remaining < 180:
+                              if not opened <= now < closed:
                                   continue
 
                               scanned += 1
@@ -184,9 +286,7 @@ jobs:
                               nb = price(m, "no_bid")
                               na = price(m, "no_ask")
 
-                              quotes = [yb, ya, nb, na]
-
-                              if any(q is None for q in quotes):
+                              if None in (yb, ya, nb, na):
                                   continue
 
                               if not (
@@ -195,82 +295,301 @@ jobs:
                               ):
                                   continue
 
-                              if max(ya-yb, na-nb) > 0.04:
-                                  continue
-
                               symbol = next((
-                                  x for x in symbols
-                                  if series_ticker.upper()
-                                  == "KX" + x + "15M"
+                                  x for x in SYMBOLS
+                                  if st.upper() == "KX"+x+"15M"
                               ), None)
 
                               if not symbol:
-                                  gaps.append(series_ticker)
+                                  gaps.add(st+": no independent feed")
                                   continue
 
                               if symbol not in cache:
                                   try:
-                                      cache[symbol] = momentum(symbol)
+                                      cache[symbol] = candles(symbol)
                                   except Exception:
                                       cache[symbol] = None
 
-                              result = cache[symbol]
+                              d = cache[symbol]
 
-                              if result is None:
-                                  gaps.append(series_ticker)
+                              if d is None:
+                                  gaps.add(st+": stale or missing feed")
                                   continue
 
-                              prev, recent = result
+                              previous = history.get(ticker, {})
 
-                              if prev <= -0.001 and recent >= 0.0015:
-                                  signal = "DOWN to UP reversal"
-                              elif prev >= 0.001 and recent <= -0.0015:
-                                  signal = "UP to DOWN reversal"
-                              else:
+                              direction = (
+                                  "YES" if d["m3"] > 0
+                                  else "NO"
+                              )
+
+                              signal = None
+
+                              if (
+                                  d["prior3"] < -0.001
+                                  and d["m3"] > 0.0015
+                                  and d["m1"] > 0
+                              ):
+                                  signal = "DOWN TO UP FLIP"
+                                  direction = "YES"
+
+                              elif (
+                                  d["prior3"] > 0.001
+                                  and d["m3"] < -0.0015
+                                  and d["m1"] < 0
+                              ):
+                                  signal = "UP TO DOWN FLIP"
+                                  direction = "NO"
+
+                              elif (
+                                  d["spot"] > d["high"]
+                                  and d["m3"] > 0.001
+                                  and d["m5"] > 0
+                              ):
+                                  signal = "UP BREAKOUT WATCH"
+                                  direction = "YES"
+
+                              elif (
+                                  d["spot"] < d["low"]
+                                  and d["m3"] < -0.001
+                                  and d["m5"] < 0
+                              ):
+                                  signal = "DOWN BREAKOUT WATCH"
+                                  direction = "NO"
+
+                              elif (
+                                  abs(d["m1"]) > 0.001
+                                  and d["m1"]*d["m3"] > 0
+                                  and d["m3"]*d["m5"] > 0
+                              ):
+                                  signal = "MOMENTUM WATCH"
+
+                              strike = num(m.get("floor_strike"))
+                              strike_type = m.get("strike_type")
+
+                              # Do not infer a strike from a ticker.
+                              valid_strike = (
+                                  strike is not None
+                                  and strike > 0
+                                  and strike_type in (
+                                      "greater", "greater_or_equal"
+                                  )
+                                  and 0.8 < d["spot"]/strike < 1.2
+                              )
+
+                              ask = ya if direction == "YES" else na
+                              bid = yb if direction == "YES" else nb
+
+                              record = {
+                                  "time": now,
+                                  "direction": direction,
+                                  "yes_bid": yb,
+                                  "yes_ask": ya,
+                                  "no_bid": nb,
+                                  "no_ask": na,
+                                  "momentum": d["m3"],
+                                  "signal": signal,
+                                  "last_alert": previous.get(
+                                      "last_alert", 0
+                                  ),
+                                  "watch_side": previous.get(
+                                      "watch_side"
+                                  ),
+                                  "watch_price": previous.get(
+                                      "watch_price"
+                                  )
+                              }
+
+                              history[ticker] = record
+
+                              # Monitor previous alerts, not positions.
+                              old_side = previous.get("watch_side")
+                              old_price = num(
+                                  previous.get("watch_price")
+                              )
+
+                              if old_side and old_price is not None:
+                                  exit_bid = (
+                                      yb if old_side == "YES" else nb
+                                  )
+
+                                  change = (
+                                      exit_bid-old_price
+                                      -fee(old_price)-fee(exit_bid)
+                                  )
+
+                                  invalidated = (
+                                      direction != old_side
+                                      and abs(d["m3"]) > 0.001
+                                  )
+
+                                  if change >= 0.10 or invalidated:
+                                      label = (
+                                          "INVALIDATION WATCH"
+                                          if invalidated
+                                          else "PROFIT WATCH"
+                                      )
+
+                                      alerts.append((
+                                          2,
+                                          f"{label} | {symbol}\n"
+                                          f"{ticker}\n"
+                                          f"Prior watch: {old_side} "
+                                          f"{old_price:.0%}\n"
+                                          f"Current bid: {exit_bid:.0%}\n"
+                                          f"Estimated net change: "
+                                          f"{change:+.0%}\n"
+                                          "Hypothetical watch only."
+                                      ))
+
+                                      record["watch_side"] = None
+                                      record["watch_price"] = None
+
+                              if not signal:
                                   continue
+
+                              if remaining < MIN_REMAINING:
+                                  continue
+
+                              if not MIN_ENTRY <= ask <= MAX_ENTRY:
+                                  continue
+
+                              if ask-bid > MAX_SPREAD:
+                                  continue
+
+                              if not valid_strike:
+                                  gaps.add(st+": strike unverified")
+                                  continue
+
+                              if now-record["last_alert"] < 360:
+                                  continue
+
+                              depth = book_depth(
+                                  ticker, direction, ask
+                              )
+
+                              if depth < MIN_DEPTH:
+                                  continue
+
+                              eligible += 1
+
+                              # Experimental zero-drift model.
+                              # Stress volatility and spot basis.
+                              horizon = max(remaining/60, 1)
+                              probabilities = []
+
+                              for factor in (0.8, 1, 1.5):
+                                  for basis in (-0.001, 0, 0.001):
+                                      spot = d["spot"]*(1+basis)
+                                      z = math.log(spot/strike)/(
+                                          d["sigma"]*factor
+                                          *math.sqrt(horizon)
+                                      )
+
+                                      p = cdf(z)
+
+                                      probabilities.append(
+                                          p if direction == "YES"
+                                          else 1-p
+                                      )
+
+                              lower = min(probabilities)
+                              upper = max(probabilities)
+                              breakeven = ask+fee(ask)
+                              edge = lower-breakeven
+
+                              if edge < MIN_MODEL_EDGE:
+                                  continue
+
+                              close_label = datetime.fromtimestamp(
+                                  closed, timezone.utc
+                              ).strftime("%H:%M UTC")
 
                               alerts.append((
-                                  abs(recent),
-                                  f"{symbol}: {signal}\n"
+                                  edge,
+                                  f"MODEL WATCH | {symbol}\n"
+                                  f"{signal}\n"
                                   f"Market: {ticker}\n"
-                                  f"YES bid/ask: {yb:.0%}/{ya:.0%}\n"
-                                  f"NO bid/ask: {nb:.0%}/{na:.0%}\n"
-                                  f"Prior 3m: {prev:+.2%}\n"
-                                  f"Latest 3m: {recent:+.2%}\n"
-                                  f"Closes: {closed:%H:%M} UTC\n"
-                                  "Risk: reversal may fail.\n"
-                                  "Invalidation: momentum reverses again.\n"
-                                  "WATCH ONLY: edge, strike, fees and "
-                                  "executable depth not verified."
+                                  f"Side: {direction}\n"
+                                  f"Bid/ask: {bid:.0%}/{ask:.0%}\n"
+                                  f"Displayed depth: {depth:.0f}\n"
+                                  f"Spot: {d['spot']:.6g}\n"
+                                  f"Strike: {strike:.6g}\n"
+                                  f"1m: {d['m1']:+.2%}\n"
+                                  f"3m: {d['m3']:+.2%}\n"
+                                  f"5m: {d['m5']:+.2%}\n"
+                                  f"Model range: "
+                                  f"{lower:.0%}-{upper:.0%}\n"
+                                  f"Est. break-even: {breakeven:.0%}\n"
+                                  f"Stress edge: {edge:+.0%}\n"
+                                  f"Expires: {close_label}\n"
+                                  "Invalidation: momentum flips "
+                                  "or price edge disappears.\n"
+                                  "Risk: settlement basis, fees "
+                                  "and model not validated."
                               ))
 
+                              record["last_alert"] = now
+                              record["watch_side"] = direction
+                              record["watch_price"] = ask
+
                           except Exception:
-                              gaps.append(series_ticker)
+                              gaps.add(st+": market data incomplete")
 
                       cursor = response.get("cursor")
+
                       if not cursor:
                           break
 
+                      if time.time()-START > 200:
+                          gaps.add("Scan time limit")
+                          break
+
               except Exception:
-                  gaps.append(series_ticker)
+                  gaps.add(st+": request failed")
 
-          alerts.sort(key=lambda x: x[0], reverse=True)
+          # Keep seven days of latest contract observations.
+          cutoff = time.time()-7*86400
 
-          print("Active contracts scanned:", scanned)
-          print("Reversal observations:", len(alerts))
-          print("Coverage gaps:", sorted(set(gaps)))
+          history = {
+              k:v for k,v in history.items()
+              if v.get("time", 0) > cutoff
+          }
+
+          with open(HISTORY, "w") as f:
+              json.dump(history, f)
+
+          alerts.sort(key=lambda a:a[0], reverse=True)
+
+          print("Markets scanned:", scanned)
+          print("Liquidity-screened candidates:", eligible)
+          print("History records:", len(history))
+          print("Alerts:", len(alerts))
+          print("Coverage gaps:", sorted(gaps))
 
           if alerts:
-              message = (
-                  "DOOM6 | REVERSAL WATCH\n"
-                  + now.strftime("%Y-%m-%d %H:%M UTC")
-                  + "\n\n"
-                  + "\n\n".join(a[1] for a in alerts[:4])
-                  + "\n\nRecheck live prices before acting."
-                  + "\nCoverage incomplete. No validated trade edge."
+              stamp = datetime.now(timezone.utc).strftime(
+                  "%Y-%m-%d %H:%M UTC"
               )
+
+              message = (
+                  "DOOM6 V2 | INTELLIGENCE WATCH\n"
+                  + stamp + "\n\n"
+                  + "\n\n".join(a[1] for a in alerts[:3])
+                  + "\n\nExperimental observations only."
+                  + "\nRecheck quotes before acting."
+                  + "\nCoverage gaps: " + str(len(gaps))
+              )
+
               send(message)
           else:
-              print("No qualifying reversal observations.")
+              print("No qualifying alerts. Staying silent.")
 
           PY
+
+      - name: Save market history
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .doom6
+          key: doom6-v2-${{ github.run_id }}
