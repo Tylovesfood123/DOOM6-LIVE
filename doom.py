@@ -1,25 +1,30 @@
 # ==========================================================
-# DOOM V13.2 - AUTOMATIC POSITION GUARDIAN
-# Existing scanner and screenshot engine
-# Shadow testing only
+# DOOM TELEGRAM BETA
+# Review screenshots + existing automatic Guardian
+# Shadow validation before production activation
 # No automated trading
 # ==========================================================
 
 import os
-import time
 import json
+import time
 import tempfile
 import urllib.request
 
 from pathlib import Path
-from decimal import Decimal
-from datetime import datetime
-from zoneinfo import ZoneInfo
 
-VERSION = "DOOM V13.2 AUTO GUARDIAN"
+from doom_review import (
+    merge_review,
+    review_report,
+    self_test as review_test
+)
+
+from doom_review_ocr import read_review
+
+VERSION = "DOOM TELEGRAM BETA"
 
 BASE_COMMIT = (
-    "48b01b11f9a5f2d5a1bd25e9f4e05336493600a7"
+    "79fcedd570a1970bf614edf37482ea9ac55d5ac6"
 )
 
 BASE_URL = (
@@ -32,10 +37,6 @@ os.environ["DOOM_SHADOW_MODE"] = "1"
 os.environ["DOOM_V13_LIVE"] = "0"
 os.environ["DOOM_UNIFIED_LIVE"] = "0"
 
-MIN_REMAINING = 30
-MAX_TIMER_DRIFT = 25
-MAX_LEGS = 21
-
 
 def log(event, **data):
 
@@ -47,285 +48,11 @@ def log(event, **data):
     )
 
 
-def reject(reason):
-
-    return None, reason
-
-
 # ==========================================================
-# VERIFY COMPLETE SCREENSHOT
+# CONNECT REVIEW READER
 # ==========================================================
 
-def validate_screenshot(result):
-
-    if not result:
-        return reject("Screenshot not recognized")
-
-    total = result.get("total")
-    legs = result.get("legs", {})
-    countdown = result.get("countdown")
-    window = result.get("window")
-
-    if not isinstance(total, int):
-        return reject("Unknown combo size")
-
-    if not 2 <= total <= MAX_LEGS:
-        return reject("Invalid combo size")
-
-    if len(legs) != total:
-        return reject(
-            f"Only {len(legs)}/{total} legs visible"
-        )
-
-    if countdown is None:
-        return reject("Countdown not verified")
-
-    if not MIN_REMAINING <= countdown <= 900:
-        return reject("Insufficient remaining time")
-
-    if not window:
-        return reject("Expiry window not verified")
-
-    for asset, row in legs.items():
-
-        if row.get("side") not in ("yes", "no"):
-            return reject(
-                f"{asset} direction unverified"
-            )
-
-        if not row.get("ocr_confirmed"):
-            return reject(
-                f"{asset} OCR confirmation missing"
-            )
-
-        try:
-
-            if Decimal(row["strike"]) <= 0:
-                return reject("Invalid strike")
-
-        except Exception:
-            return reject("Invalid strike")
-
-    return legs, None
-
-
-# ==========================================================
-# VERIFY LIVE CONTRACT MATCH
-# ==========================================================
-
-def strike_matches(displayed, actual):
-
-    try:
-
-        expected = Decimal(str(displayed))
-        observed = Decimal(str(actual))
-
-        if not expected.is_finite():
-            return False
-
-        if not observed.is_finite():
-            return False
-
-        precision = expected.as_tuple().exponent
-
-        tolerance = (
-            Decimal(10) ** precision
-        ) / Decimal(2)
-
-        return (
-            abs(expected - observed)
-            <= tolerance
-        )
-
-    except Exception:
-
-        return False
-
-
-def match_position(engine, result, received):
-
-    selected, error = validate_screenshot(result)
-
-    if error:
-        return reject(error)
-
-    expected_expiry = (
-        received + result["countdown"]
-    )
-
-    if expected_expiry - time.time() < MIN_REMAINING:
-        return reject("Screenshot too late")
-
-    contracts = []
-    expiries = set()
-
-    for asset, row in selected.items():
-
-        data = engine["kalshi"](
-            "/markets",
-            {
-                "series_ticker": (
-                    "KX" + asset + "15M"
-                ),
-                "status": "open",
-                "limit": 100
-            }
-        )
-
-        if not isinstance(data, dict):
-            return reject(
-                f"{asset} market unavailable"
-            )
-
-        if data.get("cursor"):
-            return reject(
-                f"{asset} incomplete market search"
-            )
-
-        matches = []
-
-        for market in data.get("markets", []):
-
-            ticker = market.get("ticker", "")
-
-            if engine["asset_of"](ticker) != asset:
-                continue
-
-            if not engine["active_market"](market):
-                continue
-
-            if market.get("cap_strike") is not None:
-                continue
-
-            if not strike_matches(
-                row["strike"],
-                market.get("floor_strike")
-            ):
-                continue
-
-            expiry = engine["epoch"](
-                market.get("close_time")
-            )
-
-            if expiry is None:
-                continue
-
-            if abs(
-                expiry - expected_expiry
-            ) > MAX_TIMER_DRIFT:
-                continue
-
-            displayed_window = datetime.fromtimestamp(
-                expiry,
-                ZoneInfo("America/New_York")
-            ).strftime(
-                "%I:%M %p ET"
-            ).lstrip("0")
-
-            if displayed_window != result["window"]:
-                continue
-
-            matches.append((ticker, expiry))
-
-        if len(matches) != 1:
-            return reject(
-                f"{asset} contract not uniquely verified"
-            )
-
-        ticker, expiry = matches[0]
-
-        expiries.add(expiry)
-
-        contracts.append({
-            "ticker": ticker,
-            "side": row["side"]
-        })
-
-    if len(expiries) != 1:
-        return reject("Mixed expiry windows")
-
-    expiry = next(iter(expiries))
-
-    if expiry - time.time() < MIN_REMAINING:
-        return reject("Contract window ending")
-
-    return {
-        "ticker": None,
-        "legs": contracts,
-        "expiry": expiry,
-        "previous": {},
-        "cursor": 0,
-        "last_alert": 0,
-        "last_signal": "",
-        "registered": time.time()
-    }, None
-
-
-# ==========================================================
-# REGISTER WITH EXISTING GUARDIAN
-# ==========================================================
-
-def register_position(
-    engine,
-    guardian,
-    chat,
-    result,
-    received
-):
-
-    position, error = match_position(
-        engine,
-        result,
-        received
-    )
-
-    if error:
-
-        engine["send"](
-            chat,
-            "UNVERIFIED | " + error
-        )
-
-        log(
-            "POSITION REJECTED",
-            reason=error
-        )
-
-        return False
-
-    with guardian["LOCK"]:
-
-        guardian["POSITIONS"][chat] = position
-
-        guardian["save_positions"]()
-
-    log(
-        "POSITION REGISTERED",
-        legs=len(position["legs"]),
-        expiry=position["expiry"],
-        trading=False
-    )
-
-    engine["send"](
-        chat,
-        "GUARDIAN ACTIVE | "
-        f"{len(position['legs'])} legs matched.\n"
-        "Monitoring reference-price risk.\n"
-        "Ownership and cash-out unverified."
-    )
-
-    return True
-
-
-# ==========================================================
-# SCREENSHOT HANDLER
-# ==========================================================
-
-def install_auto_reader(
-    engine,
-    guardian,
-    reader
-):
+def install_beta(engine):
 
     original = engine["handle"]
 
@@ -339,7 +66,6 @@ def install_auto_reader(
             return
 
         photos = message.get("photo", [])
-
         document = message.get("document", {})
 
         file_id = None
@@ -355,6 +81,7 @@ def install_auto_reader(
             file_id = document.get("file_id")
 
         if not file_id:
+
             return original(message)
 
         received = message.get("date")
@@ -363,18 +90,16 @@ def install_auto_reader(
 
             engine["send"](
                 chat,
-                "UNVERIFIED | Missing message timestamp"
+                "UNVERIFIED | Missing timestamp"
             )
 
             return
 
-        age = time.time() - received
-
-        if not -5 <= age <= 30:
+        if not -5 <= time.time() - received <= 30:
 
             engine["send"](
                 chat,
-                "UNVERIFIED | Screenshot message stale"
+                "UNVERIFIED | Stale message"
             )
 
             return
@@ -383,41 +108,59 @@ def install_auto_reader(
 
             with tempfile.TemporaryDirectory() as folder:
 
-                path = Path(folder) / "position.jpg"
+                path = Path(folder) / "review.jpg"
 
                 engine["download_image"](
                     file_id,
                     path
                 )
 
-                result = reader["read_image"](path)
+                result = read_review(path)
 
-            register_position(
-                engine,
-                guardian,
+            if result is None:
+
+                # Existing Guardian handles
+                # other screenshot layouts.
+
+                return original(message)
+
+            session = merge_review(
                 chat,
-                result,
-                received
+                result
+            )
+
+            engine["send"](
+                chat,
+                review_report(session)
+            )
+
+            log(
+                "REVIEW PROCESSED",
+                recognized=len(session["legs"]),
+                total=session["total"],
+                owned_position=False,
+                trading=False
             )
 
         except Exception as exc:
 
             log(
-                "POSITION ERROR",
+                "REVIEW ERROR",
                 error=type(exc).__name__
             )
 
             engine["send"](
                 chat,
-                "UNVERIFIED | Position verification failed"
+                "UNVERIFIED | Screenshot processing failed"
             )
 
     engine["handle"] = handle
 
     log(
-        "AUTO GUARDIAN INSTALLED",
-        screenshot_registration=True,
-        strict_matching=True,
+        "TELEGRAM BETA HANDLER INSTALLED",
+        review_screenshots=True,
+        overlapping_screenshots=True,
+        guardian=True,
         shadow=True,
         trading=False
     )
@@ -426,75 +169,62 @@ def install_auto_reader(
 
 
 # ==========================================================
-# SAFETY REGRESSION TESTS
+# OPTIONAL REAL IMAGE FIXTURES
 # ==========================================================
 
-def self_test():
+def fixture_test():
 
-    assert strike_matches(
-        "47186.83",
-        "47186.83"
-    )
+    directory = Path("/app/test-screenshots")
 
-    assert not strike_matches(
-        "47186.83",
-        "47186.93"
-    )
+    if not directory.exists():
 
-    incomplete = {
-        "total": 11,
-        "legs": {},
-        "countdown": 406,
-        "window": "8:30 PM ET"
-    }
+        log("IMAGE FIXTURES MISSING")
+        return
 
-    assert validate_screenshot(
-        incomplete
-    )[0] is None
+    for path in sorted(directory.iterdir())[:12]:
 
-    complete = {
-        "total": 2,
-        "countdown": 120,
-        "window": "8:30 PM ET",
-        "legs": {
-            "BTC": {
-                "strike": "47186.83",
-                "side": "yes",
-                "ocr_confirmed": True
-            },
-            "SOL": {
-                "strike": "57.4277",
-                "side": "no",
-                "ocr_confirmed": True
-            }
-        }
-    }
+        if path.suffix.lower() not in (
+            ".png", ".jpg", ".jpeg", ".webp"
+        ):
+            continue
 
-    assert validate_screenshot(
-        complete
-    )[0] is not None
+        try:
 
-    complete["legs"]["BTC"]["side"] = "unknown"
+            result = read_review(path)
 
-    assert validate_screenshot(
-        complete
-    )[0] is None
+            if result is None:
 
-    log(
-        "AUTO GUARDIAN SELF TEST PASSED",
-        strike_matching=True,
-        incomplete_combo_rejection=True,
-        direction_validation=True
-    )
+                log(
+                    "FIXTURE UNRECOGNIZED",
+                    file=path.name
+                )
+
+                continue
+
+            log(
+                "FIXTURE RESULT",
+                file=path.name,
+                recognized=len(result["legs"]),
+                total=result["total"]
+            )
+
+        except Exception as exc:
+
+            log(
+                "FIXTURE ERROR",
+                file=path.name,
+                error=type(exc).__name__
+            )
 
 
 # ==========================================================
-# LOAD VERIFIED V13.2 BASE
+# START EXISTING GUARDIAN
 # ==========================================================
 
 def main():
 
-    self_test()
+    review_test()
+    fixture_test()
 
     with urllib.request.urlopen(
         BASE_URL,
@@ -503,83 +233,52 @@ def main():
 
         source = response.read().decode("utf-8")
 
-    if "def install_reader(" not in source:
+    if "def install_auto_reader(" not in source:
 
         raise RuntimeError(
-            "Unexpected V13.2 source"
+            "Unexpected Guardian source"
         )
 
-    reader = {
-        "__name__": "doom_v132_base",
+    base = {
+        "__name__": "doom_auto_guardian",
         "__file__": "/app/doom.py"
     }
 
     exec(
         compile(
             source,
-            "doom_v132_base.py",
+            "doom_auto_guardian.py",
             "exec"
         ),
-        reader
+        base
     )
 
-    original_reader = reader["install_reader"]
+    original_install = base["install_auto_reader"]
 
-    def upgraded_reader(engine):
+    def upgraded_install(
+        engine,
+        guardian,
+        reader
+    ):
 
-        engine = original_reader(engine)
-
-        # Existing V13 handler closes over its
-        # Guardian module globals.
-
-        previous = engine["handle"]
-
-        guardian = None
-
-        for cell in previous.__closure__ or ():
-
-            candidate = cell.cell_contents
-
-            if not callable(candidate):
-                continue
-
-            namespace = getattr(
-                candidate,
-                "__globals__",
-                {}
-            )
-
-            if (
-                "POSITIONS" in namespace
-                and "LOCK" in namespace
-                and "save_positions" in namespace
-            ):
-
-                guardian = namespace
-                break
-
-        if guardian is None:
-
-            raise RuntimeError(
-                "Guardian namespace not found"
-            )
-
-        return install_auto_reader(
+        engine = original_install(
             engine,
             guardian,
             reader
         )
 
-    reader["install_reader"] = upgraded_reader
+        return install_beta(engine)
+
+    base["install_auto_reader"] = upgraded_install
 
     log(
-        "STARTUP",
+        "BETA STARTUP",
         pinned_base=BASE_COMMIT,
         shadow=True,
         trading=False
     )
 
-    reader["main"]()
+    base["main"]()
 
 
 if __name__ == "__main__":
