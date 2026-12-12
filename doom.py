@@ -1,22 +1,18 @@
 
 import os
 import time
-import socket
 import tempfile
 import urllib.request
-import urllib.error
 
 from pathlib import Path
 from PIL import Image
 
-from doom_review import (
-    review_report,
-    self_test
+from doom_review_ocr import (
+    read_review,
+    format_beta
 )
 
-from doom_review_ocr import read_review
-
-VERSION = "DOOM NETWORK RECOVERY V1"
+VERSION = "DOOM BETA FINAL READER"
 
 LIVE = (
     os.getenv("DOOM_BETA_LIVE") == "1"
@@ -46,38 +42,15 @@ UNIFIED = (
 
 GUARDIAN = "doom-v13-stay-exit"
 
-RETRY_DELAYS = (0, 1, 3)
 
+def log(*args):
 
-def log(event, *details):
-
-    print(
-        VERSION,
-        event,
-        *details,
-        flush=True
-    )
-
-
-def error_type(exc):
-
-    if isinstance(exc, urllib.error.HTTPError):
-        return f"HTTP_{exc.code}"
-
-    if isinstance(exc, urllib.error.URLError):
-        return (
-            "NETWORK_"
-            + type(exc.reason).__name__
-        )
-
-    return type(exc).__name__
+    print(VERSION, *args, flush=True)
 
 
 def load_module(ref, name):
 
-    source = None
-
-    for delay in RETRY_DELAYS:
+    for delay in (0, 1, 3):
 
         if delay:
             time.sleep(delay)
@@ -93,45 +66,38 @@ def load_module(ref, name):
                     "utf-8"
                 )
 
-            break
+            namespace = {
+                "__name__": name,
+                "__file__": "/app/doom.py"
+            }
 
-        except (
-            urllib.error.URLError,
-            TimeoutError,
-            OSError
-        ) as exc:
-
-            log(
-                "MODULE DOWNLOAD ERROR",
-                name,
-                error_type(exc)
+            exec(
+                compile(
+                    source,
+                    name + ".py",
+                    "exec"
+                ),
+                namespace
             )
 
-    if source is None:
+            return namespace
 
-        raise RuntimeError(
-            "Module download failed: " + name
-        )
+        except Exception as exc:
 
-    namespace = {
-        "__name__": name,
-        "__file__": "/app/doom.py"
-    }
+            log(
+                "MODULE ERROR",
+                name,
+                type(exc).__name__
+            )
 
-    exec(
-        compile(source, name + ".py", "exec"),
-        namespace
+    raise RuntimeError(
+        "Unable to load " + name
     )
 
-    return namespace
 
+def download_image(engine, file_id, path):
 
-def download_with_retry(engine, file_id, path):
-
-    for attempt, delay in enumerate(
-        RETRY_DELAYS,
-        start=1
-    ):
+    for delay in (0, 1, 3):
 
         if delay:
             time.sleep(delay)
@@ -140,136 +106,40 @@ def download_with_retry(engine, file_id, path):
 
             path.unlink(missing_ok=True)
 
-            log(
-                "IMAGE DOWNLOAD START",
-                attempt
-            )
-
             engine["download_image"](
                 file_id,
                 path
             )
 
-            if not path.exists():
-
-                raise OSError(
-                    "Image file missing"
-                )
-
-            if path.stat().st_size == 0:
-
-                raise OSError(
-                    "Empty image file"
-                )
-
             with Image.open(path) as image:
-
                 image.verify()
 
-            log(
-                "IMAGE DOWNLOAD SUCCESS",
-                attempt,
-                path.stat().st_size
-            )
+            log("IMAGE READY")
 
             return True
 
         except Exception as exc:
 
             log(
-                "IMAGE DOWNLOAD ERROR",
-                attempt,
-                error_type(exc)
+                "DOWNLOAD ERROR",
+                type(exc).__name__
             )
-
-            if isinstance(
-                exc,
-                urllib.error.HTTPError
-            ):
-
-                if exc.code in (
-                    400, 401, 403, 404
-                ):
-                    break
 
     return False
 
 
-def safe_send(engine, chat, message):
+def send(engine, chat, text):
 
     try:
 
-        engine["send"](
-            chat,
-            message
-        )
+        engine["send"](chat, text)
 
     except Exception as exc:
 
         log(
-            "TELEGRAM SEND ERROR",
-            error_type(exc)
+            "SEND ERROR",
+            type(exc).__name__
         )
-
-
-def format_result(result):
-
-    legs = result.get("legs", {})
-    total = result.get("total")
-
-    if not legs:
-
-        return (
-            "⚪ UNVERIFIED\n"
-            "No complete picks recognized."
-        )
-
-    percentages = [
-        (asset, row["percentage"])
-        for asset, row in legs.items()
-        if type(row.get("percentage"))
-        in (int, float)
-    ]
-
-    lines = [
-        "⚪ UNVERIFIED",
-        f"Recognized: {len(legs)}/{total}"
-    ]
-
-    if percentages:
-
-        asset, percentage = min(
-            percentages,
-            key=lambda item: item[1]
-        )
-
-        lines.append(
-            f"Lowest displayed: "
-            f"{asset} {percentage:g}%"
-        )
-
-    source = result.get(
-        "source",
-        "UNKNOWN"
-    )
-
-    if source == "GEMINI_VISION":
-
-        lines.append(
-            "Reader: AI Vision"
-        )
-
-    elif source == "OCR_FALLBACK":
-
-        lines.append(
-            "Reader: OCR backup"
-        )
-
-    lines.append(
-        "Position and expiry not verified."
-    )
-
-    return "\n".join(lines)
 
 
 def install_reader(engine):
@@ -279,65 +149,48 @@ def install_reader(engine):
     def handle(message):
 
         chat = str(
-            message.get(
-                "chat", {}
-            ).get("id", "")
+            message.get("chat", {}).get("id", "")
         )
 
         if chat != str(engine["OWNER"]):
             return
 
         photos = message.get("photo", [])
-        document = message.get("document", {})
+        document = message.get("document") or {}
 
         file_id = None
 
         if photos:
 
-            file_id = photos[-1].get(
-                "file_id"
-            )
+            file_id = photos[-1].get("file_id")
 
         elif document.get(
             "mime_type", ""
         ).startswith("image/"):
 
-            file_id = document.get(
-                "file_id"
-            )
+            file_id = document.get("file_id")
 
         if not file_id:
 
             return original(message)
 
-        received = message.get("date")
+        stamp = message.get("date")
 
-        if not isinstance(
-            received,
-            (int, float)
+        if (
+            not isinstance(stamp, (int, float))
+            or not -5 <= time.time() - stamp <= 120
         ):
 
-            safe_send(
+            send(
                 engine,
                 chat,
                 "⚪ UNVERIFIED\n"
-                "Message timestamp missing."
+                "Screenshot message expired."
             )
 
             return
 
-        age = time.time() - received
-
-        if not -5 <= age <= 120:
-
-            safe_send(
-                engine,
-                chat,
-                "⚪ UNVERIFIED\n"
-                "Screenshot message too old."
-            )
-
-            return
+        started = time.monotonic()
 
         log("SCREENSHOT RECEIVED")
 
@@ -345,20 +198,15 @@ def install_reader(engine):
 
             with tempfile.TemporaryDirectory() as folder:
 
-                path = (
-                    Path(folder)
-                    / "screen.jpg"
-                )
+                path = Path(folder) / "screen.jpg"
 
-                downloaded = download_with_retry(
+                if not download_image(
                     engine,
                     file_id,
                     path
-                )
+                ):
 
-                if not downloaded:
-
-                    safe_send(
+                    send(
                         engine,
                         chat,
                         "⚪ UNVERIFIED\n"
@@ -367,67 +215,37 @@ def install_reader(engine):
 
                     return
 
-                log("VISION PROCESSING START")
+                result = read_review(path)
 
-                try:
-
-                    result = read_review(path)
-
-                except Exception as exc:
-
-                    log(
-                        "VISION PROCESSING ERROR",
-                        error_type(exc)
-                    )
-
-                    safe_send(
-                        engine,
-                        chat,
-                        "⚪ UNVERIFIED\n"
-                        "Vision processing failed."
-                    )
-
-                    return
-
-            if not result:
-
-                log("NO VERIFIED IMAGE DATA")
-
-                safe_send(
-                    engine,
-                    chat,
-                    "⚪ UNVERIFIED\n"
-                    "Screenshot details unreadable "
-                    "or unsupported."
-                )
-
-                return
+            reply = format_beta(result)
 
             log(
-                "SCREENSHOT PROCESSED",
-                result.get("source"),
-                len(result.get("legs", {})),
-                result.get("total")
+                "ANALYSIS COMPLETE",
+                round(
+                    time.monotonic() - started,
+                    2
+                ),
+                "SECONDS"
             )
 
-            safe_send(
+            send(
                 engine,
                 chat,
-                format_result(result)
+                reply
             )
 
         except Exception as exc:
 
             log(
-                "SCREENSHOT PIPELINE ERROR",
-                error_type(exc)
+                "ANALYSIS ERROR",
+                type(exc).__name__
             )
 
-            safe_send(
+            send(
                 engine,
                 chat,
                 "⚪ UNVERIFIED\n"
-                "Screenshot pipeline failed."
+                "Screenshot analysis failed."
             )
 
     engine["handle"] = handle
@@ -436,8 +254,6 @@ def install_reader(engine):
 
 
 def main():
-
-    self_test()
 
     guardian = load_module(
         GUARDIAN,
@@ -464,9 +280,9 @@ def main():
 
         log(
             "CORE READY",
-            "live=", LIVE,
-            "guardian=True",
-            "trading=False"
+            "LIVE", LIVE,
+            "GUARDIAN", True,
+            "TRADING", False
         )
 
         return engine
