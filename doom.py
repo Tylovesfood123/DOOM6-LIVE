@@ -1,8 +1,9 @@
 
 # ==========================================================
-# DOOM V12.3 - AUTOMATIC SCREENSHOT INTELLIGENCE
-# Unified scanner + sequential screenshot analysis + Guardian
-# Shadow first. No automated trading.
+# DOOM V13 - STAY / EXIT GUARDIAN
+# Existing Telegram bot
+# Screenshot intelligence + active position monitoring
+# Read-only. No automated trading.
 # ==========================================================
 
 import os
@@ -11,117 +12,65 @@ import time
 import json
 import hashlib
 import tempfile
-import subprocess
+import threading
 import urllib.request
 
 from pathlib import Path
-from decimal import Decimal, InvalidOperation
-from collections import defaultdict
-from datetime import datetime, timezone
+from decimal import Decimal
 
-VERSION = "DOOM V12.3"
+VERSION = "DOOM V13 GUARDIAN"
+
+REPO = "Tylovesfood123/DOOM6-LIVE"
+
+BASE_PIN = (
+    "cdf061611e8404be60a1c3d04c96c3bcdb8fb264"
+)
 
 BASE_URL = (
     "https://raw.githubusercontent.com/"
-    "Tylovesfood123/DOOM6-LIVE/"
-    "doom-v12.2-unified/doom.py"
+    + REPO + "/" + BASE_PIN + "/doom.py"
 )
 
-# Force shadow mode for this release.
-os.environ["DOOM_SHADOW_MODE"] = "1"
-os.environ["DOOM_UNIFIED_LIVE"] = "0"
+# Shadow deployment is the default.
+# Production requires both explicit flags.
 
-AUTO_SIZE = 2
-MIN_SECONDS = 60
-SESSION_TTL = 180
-MAX_IMAGES = 12
-MAX_IMAGE_BYTES = 10000000
-
-HISTORY = defaultdict(dict)
-SEEN_IMAGES = defaultdict(dict)
-
-ALIASES = {
-    "BTC": "BTC",
-    "BITCOIN": "BTC",
-    "ETH": "ETH",
-    "ETHEREUM": "ETH",
-    "SOL": "SOL",
-    "SOLANA": "SOL",
-    "XRP": "XRP",
-    "DOGE": "DOGE",
-    "DOGECOIN": "DOGE",
-    "BNB": "BNB",
-    "NEAR": "NEAR",
-    "ZEC": "ZEC",
-    "ZCASH": "ZEC",
-    "HYPE": "HYPE",
-    "HYPERLIQUID": "HYPE",
-    "ADA": "ADA",
-    "AVAX": "AVAX",
-    "LTC": "LTC",
-    "TON": "TON",
-    "WTI OIL": "WTI",
-    "WTI CRUDE OIL": "WTI",
-    "WTI": "WTI",
-    "BRENT CRUDE OIL": "BRENT",
-    "BRENT OIL": "BRENT",
-    "BRENT": "BRENT",
-    "NATURAL GAS": "NATGAS",
-    "NAT GAS": "NATGAS",
-    "NATGAS": "NATGAS",
-    "GOLD": "GOLD",
-    "SILVER": "SILVER",
-    "COPPER": "COPPER",
-    "PLATINUM": "PLATINUM",
-    "PALLADIUM": "PALLADIUM",
-    "COFFEE": "COFFEE"
-}
-
-for pair in (
-    "AUDUSD", "EURUSD", "GBPUSD",
-    "USDCAD", "USDJPY", "USDMXN",
-    "USDCHF", "NZDUSD", "USDCNY",
-    "USDCNH", "USDHKD", "USDSGD",
-    "USDZAR", "USDTRY", "USDINR",
-    "USDKRW", "USDPLN", "USDTHB"
-):
-
-    ALIASES[pair] = pair
-    ALIASES[pair[:3] + "/" + pair[3:]] = pair
-
-NAME_PATTERN = re.compile(
-    r"\b(" +
-    "|".join(
-        re.escape(name)
-        for name in sorted(
-            ALIASES,
-            key=len,
-            reverse=True
-        )
-    )
-    + r")\s*15\s*(?:min|m)\b",
-    re.I
+LIVE = (
+    os.getenv("DOOM_SHADOW_MODE") == "0"
+    and os.getenv("DOOM_V13_LIVE") == "1"
 )
 
-NUMBER = r"\d[\d,]*(?:\.\d+)?"
-
-TARGET_PATTERN = re.compile(
-    r"(?:price\s+to\s+beat|target)"
-    r"\s*[:$ ]*\s*(" + NUMBER + ")",
-    re.I
+os.environ["DOOM_SHADOW_MODE"] = (
+    "0" if LIVE else "1"
 )
 
-DOLLAR_PATTERN = re.compile(
-    r"\$\s*(" + NUMBER + ")"
+os.environ["DOOM_UNIFIED_LIVE"] = (
+    "1" if LIVE else "0"
 )
 
-PERCENT_PATTERN = re.compile(
-    r"(?<!\d)(100|[0-9]{1,2})\s*%"
+INTERVAL = 10
+ALERT_INTERVAL = 20
+PRICE_MAX_AGE = 20
+MAX_LEGS = 21
+MIN_LEGS = 2
+
+# Risk thresholds are experimental.
+NEAR_STRIKE_PCT = 0.03
+WEAKENING_PCT = 0.02
+
+POSITIONS = {}
+IMAGE_HASHES = {}
+LAST_REQUEST = {}
+COOLDOWN = {}
+
+LOCK = threading.RLock()
+
+STATE_DIR = Path(
+    "/app/data/v13-live"
+    if LIVE
+    else "/app/data/v13-shadow"
 )
 
-COUNTDOWN_PATTERN = re.compile(
-    r"(?<!\d)(1[0-5]|[0-9]):([0-5]\d)(?!\d)"
-)
+STATE_FILE = STATE_DIR / "positions.json"
 
 
 def log(event, **data):
@@ -134,856 +83,887 @@ def log(event, **data):
     )
 
 
-def decimal_value(value):
+def number(value):
+
+    try:
+        return float(value)
+    except (ValueError, TypeError):
+        return None
+
+
+def save_positions():
+
+    with LOCK:
+
+        STATE_DIR.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        temporary = STATE_FILE.with_suffix(
+            ".tmp"
+        )
+
+        temporary.write_text(
+            json.dumps(POSITIONS)
+        )
+
+        temporary.replace(STATE_FILE)
+
+
+def load_positions():
+
+    if not STATE_FILE.exists():
+        return
 
     try:
 
-        result = Decimal(
-            str(value).replace(",", "")
+        data = json.loads(
+            STATE_FILE.read_text()
         )
 
-        if not result.is_finite():
-            return None
+        if isinstance(data, dict):
+            POSITIONS.update(data)
 
-        return result
+    except Exception as exc:
 
-    except (
-        InvalidOperation,
-        ValueError,
-        TypeError
-    ):
-
-        return None
-
-
-def utc():
-
-    return datetime.now(
-        timezone.utc
-    ).isoformat()
-
-
-# ==========================================================
-# OCR
-# ==========================================================
-
-def ocr_text(path, mode):
-
-    result = subprocess.run(
-        [
-            "tesseract",
-            str(path),
-            "stdout",
-            "--psm",
-            str(mode)
-        ],
-        capture_output=True,
-        text=True,
-        timeout=12,
-        check=True
-    )
-
-    return result.stdout
-
-
-def normalize(text):
-
-    return (
-        text.replace("\u00a0", " ")
-        .replace("％", "%")
-        .replace("−", "-")
-    )
-
-
-# ==========================================================
-# COUNTDOWN DETECTION
-# ==========================================================
-
-def countdown_from_text(text):
-
-    # The status-bar clock may also look like a timer.
-    # Restrict detection to the 15-minute header.
-
-    first_market = NAME_PATTERN.search(text)
-
-    header = (
-        text[:first_market.start()]
-        if first_market
-        else text[:400]
-    )
-
-    header_match = re.search(
-        r"\b15\s*min\b",
-        header,
-        re.I
-    )
-
-    if not header_match:
-        return None
-
-    region = header[
-        header_match.end():
-    ]
-
-    candidates = []
-
-    for match in COUNTDOWN_PATTERN.finditer(
-        region
-    ):
-
-        seconds = (
-            int(match.group(1)) * 60
-            + int(match.group(2))
+        log(
+            "STATE LOAD ERROR",
+            error=type(exc).__name__
         )
 
-        if 0 <= seconds <= 900:
-            candidates.append(seconds)
-
-    unique = set(candidates)
-
-    if len(unique) != 1:
-        return None
-
-    return unique.pop()
-
 
 # ==========================================================
-# MARKET CARD PARSING
+# PINNED SOURCE LOADER
 # ==========================================================
 
-def parse_card(asset, block):
+def fetch_source(url):
 
-    target = None
-    current = None
-
-    target_match = TARGET_PATTERN.search(
-        block
-    )
-
-    if target_match:
-
-        target = decimal_value(
-            target_match.group(1)
-        )
-
-    # Kalshi sometimes places both column labels
-    # above their numeric values.
-
-    dollars = [
-        decimal_value(value)
-        for value in DOLLAR_PATTERN.findall(block)
-    ]
-
-    dollars = [
-        value for value in dollars
-        if value is not None and value > 0
-    ]
-
-    if target is None and dollars:
-
-        # Only use this fallback when the target
-        # label exists and the numeric row is clear.
-
-        lines = block.splitlines()
-
-        for index, line in enumerate(lines):
-
-            if not re.search(
-                r"price\s+to\s+beat|target",
-                line,
-                re.I
-            ):
-                continue
-
-            for candidate in lines[
-                index + 1:index + 4
-            ]:
-
-                values = DOLLAR_PATTERN.findall(
-                    candidate
-                )
-
-                if len(values) >= 2:
-
-                    target = decimal_value(
-                        values[0]
-                    )
-
-                    current = decimal_value(
-                        values[1]
-                    )
-
-                    break
-
-            if target is not None:
-                break
-
-    if target is None or target <= 0:
-        return None
-
-    # Prefer an explicit Now value when available.
-
-    if current is None:
-
-        now_match = re.search(
-            r"\bnow\b[^\n]*\n"
-            r"\s*\$\s*(" + NUMBER + ")",
-            block,
-            re.I
-        )
-
-        if now_match:
-
-            current = decimal_value(
-                now_match.group(1)
-            )
-
-    # Handle the two-column numeric row.
-
-    if current is None:
-
-        for line in block.splitlines():
-
-            values = [
-                decimal_value(value)
-                for value in
-                DOLLAR_PATTERN.findall(line)
-            ]
-
-            if len(values) >= 2:
-
-                if values[0] == target:
-
-                    current = values[1]
-                    break
-
-    if current is not None:
-
-        if (
-            current <= 0
-            or abs(current - target) / target
-            > Decimal("0.10")
-        ):
-
-            current = None
-
-    percentages = [
-        int(value)
-        for value in
-        PERCENT_PATTERN.findall(block)
-    ]
-
-    pairs = []
-
-    for index in range(
-        len(percentages) - 1
-    ):
-
-        first = percentages[index]
-        second = percentages[index + 1]
-
-        if first + second == 100:
-
-            pairs.append(
-                (first, second)
-            )
-
-    up = None
-    down = None
-
-    if len(set(pairs)) == 1:
-
-        up, down = pairs[0]
-
-    return {
-        "asset": asset,
-        "strike": str(target),
-        "price": (
-            str(current)
-            if current is not None
-            else None
-        ),
-        "up": up,
-        "down": down,
-        "percentages_verified": False
-    }
-
-
-def parse_text(text):
-
-    text = normalize(text)
-
-    matches = list(
-        NAME_PATTERN.finditer(text)
-    )
-
-    rows = []
-
-    for index, match in enumerate(matches):
-
-        name = match.group(1).upper()
-
-        asset = ALIASES[name]
-
-        end = (
-            matches[index + 1].start()
-            if index + 1 < len(matches)
-            else len(text)
-        )
-
-        block = text[
-            match.end():end
-        ]
-
-        row = parse_card(
-            asset,
-            block
-        )
-
-        if row:
-            rows.append(row)
-
-    return {
-        "countdown": countdown_from_text(text),
-        "rows": rows
-    }
-
-
-# ==========================================================
-# MULTIPLE OCR PASSES
-# ==========================================================
-
-def read_screenshot_v123(path):
-
-    if Path(path).stat().st_size > MAX_IMAGE_BYTES:
-        raise ValueError("Image too large")
-
-    observations = defaultdict(list)
-    timers = []
-
-    for mode in (6, 11, 3):
+    for attempt in range(5):
 
         try:
 
-            parsed = parse_text(
-                ocr_text(path, mode)
-            )
-
-            timer = parsed["countdown"]
-
-            if timer is not None:
-                timers.append(timer)
-
-            for row in parsed["rows"]:
-
-                observations[
-                    row["asset"]
-                ].append(row)
-
-        except Exception as exc:
-
-            log(
-                "OCR PASS ERROR",
-                mode=mode,
-                error_type=type(exc).__name__
-            )
-
-    countdown = None
-
-    if timers and len(set(timers)) == 1:
-        countdown = timers[0]
-
-    rows = []
-
-    for asset, candidates in observations.items():
-
-        strikes = {
-            row["strike"]
-            for row in candidates
-        }
-
-        if len(strikes) != 1:
-
-            log(
-                "OCR STRIKE CONFLICT",
-                asset=asset
-            )
-
-            continue
-
-        prices = {
-            row["price"]
-            for row in candidates
-            if row["price"] is not None
-        }
-
-        percentages = {
-            (row["up"], row["down"])
-            for row in candidates
-            if row["up"] is not None
-        }
-
-        row = dict(candidates[0])
-
-        row["price"] = (
-            next(iter(prices))
-            if len(prices) == 1
-            else None
-        )
-
-        if len(percentages) == 1:
-
-            row["up"], row["down"] = (
-                next(iter(percentages))
-            )
-
-        else:
-
-            row["up"] = None
-            row["down"] = None
-
-        row["ocr_passes"] = len(candidates)
-
-        rows.append(row)
-
-    return {
-        "countdown": countdown,
-        "rows": rows,
-        "targets": [
-            float(row["strike"])
-            for row in rows
-        ],
-        "assets": sorted({
-            row["asset"]
-            for row in rows
-        })
-    }
-
-
-# ==========================================================
-# SEQUENTIAL SCREENSHOT COMPARISON
-# ==========================================================
-
-def compare_readings(previous, current):
-
-    old_timer = previous.get("countdown")
-    new_timer = current.get("countdown")
-
-    if old_timer is None or new_timer is None:
-        return []
-
-    elapsed = old_timer - new_timer
-
-    if not 0 < elapsed <= 180:
-        return []
-
-    if previous["strike"] != current["strike"]:
-        return []
-
-    events = []
-
-    old_price = decimal_value(
-        previous.get("price")
-    )
-
-    new_price = decimal_value(
-        current.get("price")
-    )
-
-    strike = decimal_value(
-        current["strike"]
-    )
-
-    if (
-        old_price is not None
-        and new_price is not None
-        and strike is not None
-    ):
-
-        if old_price < strike < new_price:
-
-            events.append(
-                "REFERENCE DOWN TO UP CROSS"
-            )
-
-        elif new_price < strike < old_price:
-
-            events.append(
-                "REFERENCE UP TO DOWN CROSS"
-            )
-
-        if (
-            old_price > strike
-            and new_price > strike
-            and new_price < old_price
-        ):
-
-            events.append(
-                "UP DISTANCE WEAKENING"
-            )
-
-        if (
-            old_price < strike
-            and new_price < strike
-            and new_price > old_price
-        ):
-
-            events.append(
-                "DOWN DISTANCE WEAKENING"
-            )
-
-    old_up = previous.get("up")
-    new_up = current.get("up")
-
-    if old_up is not None and new_up is not None:
-
-        change = new_up - old_up
-
-        if abs(change) >= 5:
-
-            events.append(
-                f"Displayed UP change {change:+d}pp"
-            )
-
-        if old_up < 50 < new_up:
-
-            events.append(
-                "DISPLAYED DOWN TO UP FLIP"
-            )
-
-        elif new_up < 50 < old_up:
-
-            events.append(
-                "DISPLAYED UP TO DOWN FLIP"
-            )
-
-    return events
-
-
-# ==========================================================
-# SESSION MANAGEMENT
-# ==========================================================
-
-def ingest_result(engine, chat, result):
-
-    now = time.time()
-
-    session = engine["SESSIONS"].get(chat)
-
-    if (
-        not session
-        or now - session["time"] > SESSION_TTL
-    ):
-
-        session = {
-            "time": now,
-            "targets": set(),
-            "assets": set(),
-            "images": 0,
-            "cards": {},
-            "events": []
-        }
-
-        HISTORY.pop(chat, None)
-
-    if session["images"] >= MAX_IMAGES:
-
-        return session
-
-    session.setdefault("cards", {})
-    session.setdefault("events", [])
-
-    timer = result["countdown"]
-
-    for row in result["rows"]:
-
-        row = dict(row)
-
-        row["countdown"] = timer
-        row["received"] = now
-
-        asset = row["asset"]
-
-        old = HISTORY[chat].get(asset)
-
-        if old:
-
-            old_timer = old.get("countdown")
-
-            # Ignore older readings for the same
-            # strike and countdown sequence.
-
-            if (
-                old["strike"] == row["strike"]
-                and old_timer is not None
-                and timer is not None
-                and timer >= old_timer
-            ):
-
-                continue
-
-            for event in compare_readings(
-                old,
-                row
-            ):
-
-                session["events"].append(
-                    asset + " | " + event
+            with urllib.request.urlopen(
+                url,
+                timeout=40
+            ) as response:
+
+                return response.read().decode(
+                    "utf-8"
                 )
 
-        HISTORY[chat][asset] = row
+        except Exception:
 
-        session["cards"][asset] = row
+            if attempt == 4:
+                raise
 
-    session["images"] += 1
-    session["time"] = now
-
-    session["targets"] = {
-        float(row["strike"])
-        for row in session["cards"].values()
-    }
-
-    session["assets"] = set(
-        session["cards"]
-    )
-
-    session["events"] = session["events"][-30:]
-
-    engine["SESSIONS"][chat] = session
-
-    return session
+            time.sleep(
+                min(30, 2 ** attempt)
+            )
 
 
 # ==========================================================
-# ASSET + STRIKE + EXPIRY MATCHING
+# API PROTECTION
 # ==========================================================
 
-def match_targets_v123(engine, session, markets):
+def install_api_protection(engine):
 
-    matched = {}
+    original = engine["request_json"]
 
-    for asset, card in session.get(
-        "cards", {}
-    ).items():
+    api_lock = threading.RLock()
 
-        strike = decimal_value(
-            card["strike"]
-        )
+    def protected(*args, **kwargs):
 
-        timer = card.get("countdown")
+        # Preserve the inherited API signature.
+        # Serialize Guardian requests to reduce bursts.
 
-        if strike is None or timer is None:
-            continue
+        with api_lock:
 
-        candidates = []
+            now = time.monotonic()
 
-        for ticker, market in markets.items():
-
-            if engine["asset_of"](ticker) != asset:
-                continue
-
-            if not engine["active_market"](market):
-                continue
-
-            if market.get("cap_strike") is not None:
-                continue
-
-            actual = decimal_value(
-                market.get("floor_strike")
+            wait = 1.2 - (
+                now - LAST_REQUEST.get(
+                    "guardian", 0
+                )
             )
 
-            if actual is None:
-                continue
+            if wait > 0:
+                time.sleep(wait)
 
-            # Allow only rounding consistent with
-            # the screenshot's displayed precision.
+            try:
 
-            precision = max(
-                0,
-                -strike.as_tuple().exponent
-            )
+                return original(
+                    *args, **kwargs
+                )
 
-            tolerance = (
-                Decimal("0.5")
-                * Decimal(10) ** -precision
-            )
+            finally:
 
-            if abs(actual - strike) > tolerance:
-                continue
+                LAST_REQUEST["guardian"] = (
+                    time.monotonic()
+                )
 
-            expiry = engine["epoch"](
-                market.get("close_time")
-            )
-
-            if expiry is None:
-                continue
-
-            remaining = expiry - time.time()
-
-            if not 0 < remaining <= 900:
-                continue
-
-            expected = timer - (
-                time.time() - card["received"]
-            )
-
-            if expected <= 0:
-                continue
-
-            if abs(remaining - expected) > 25:
-                continue
-
-            candidates.append(market)
-
-        if len(candidates) == 1:
-
-            market = candidates[0]
-
-            matched[
-                market["ticker"]
-            ] = market
-
-        else:
-
-            log(
-                "CONTRACT MATCH GAP",
-                asset=asset,
-                candidates=len(candidates)
-            )
-
-    return matched
+    engine["request_json"] = protected
 
 
 # ==========================================================
-# AUTOMATIC SCREENSHOT REPORT
+# POSITION REGISTRATION
 # ==========================================================
 
-def screenshot_report(engine, chat, session):
+def register_combo(engine, chat, ticker):
 
-    lines = [
-        "DOOM V12.3 | SCREENSHOT INTELLIGENCE",
-        "",
-        f"Images: {session['images']}",
-        f"Unique markets: {len(session['cards'])}",
-        ""
-    ]
+    ticker = ticker.upper().strip()
 
-    for asset, row in sorted(
-        session["cards"].items()
+    if not re.fullmatch(
+        r"[A-Z0-9-]{5,250}",
+        ticker
     ):
-
-        timer = row.get("countdown")
-
-        timer_text = (
-            f"{timer}s"
-            if timer is not None
-            else "Unverified"
-        )
-
-        lines.append(
-            f"{asset} | Strike {row['strike']}"
-        )
-
-        lines.append(
-            f"Screenshot price: {row['price']}"
-        )
-
-        if row["up"] is not None:
-
-            lines.append(
-                f"Displayed UP {row['up']}% | "
-                f"DOWN {row['down']}%"
-            )
-
-        lines.append(
-            f"Captured countdown: {timer_text}"
-        )
-
-        lines.append("")
-
-    if session["events"]:
-
-        lines.append(
-            "SEQUENTIAL OBSERVATIONS"
-        )
-
-        lines.extend(
-            session["events"][-8:]
-        )
-
-    lines.extend([
-        "",
-        "Screenshot freshness not authenticated.",
-        "Displayed percentages are not forecasts.",
-        "No automated trades."
-    ])
-
-    engine["send"](
-        chat,
-        "\n".join(lines)
-    )
-
-
-# ==========================================================
-# AUTOMATIC LIVE VERIFICATION
-# ==========================================================
-
-def analyze_v123(engine, original, chat, size):
-
-    session = engine["SESSIONS"].get(chat)
-
-    if not session:
 
         engine["send"](
             chat,
-            "Send screenshots first."
+            "Invalid combo ticker."
+        )
+
+        return
+
+    market = engine["get_market"](ticker)
+
+    if not market or not engine[
+        "active_market"
+    ](market):
+
+        engine["send"](
+            chat,
+            "UNVERIFIED | Combo unavailable "
+            "or inactive."
+        )
+
+        return
+
+    legs = []
+
+    for leg in market.get(
+        "mve_selected_legs", []
+    ):
+
+        market_ticker = leg.get(
+            "market_ticker"
+        )
+
+        side = leg.get("side")
+
+        if (
+            market_ticker
+            and side in ("yes", "no")
+        ):
+
+            legs.append({
+                "ticker": market_ticker,
+                "side": side
+            })
+
+    if not MIN_LEGS <= len(legs) <= MAX_LEGS:
+
+        engine["send"](
+            chat,
+            "UNVERIFIED | Unsupported "
+            "position size."
+        )
+
+        return
+
+    if len({
+        leg["ticker"]
+        for leg in legs
+    }) != len(legs):
+
+        engine["send"](
+            chat,
+            "UNVERIFIED | Duplicate legs."
+        )
+
+        return
+
+    expiry = engine["epoch"](
+        market.get("close_time")
+    )
+
+    if expiry is None or expiry <= time.time():
+
+        engine["send"](
+            chat,
+            "UNVERIFIED | Invalid expiry."
+        )
+
+        return
+
+    with LOCK:
+
+        POSITIONS[chat] = {
+            "ticker": ticker,
+            "legs": legs,
+            "expiry": expiry,
+            "previous": {},
+            "cursor": 0,
+            "last_alert": 0,
+            "last_signal": "",
+            "registered": time.time()
+        }
+
+        save_positions()
+
+    engine["send"](
+        chat,
+        "DOOM V13 | GUARDIAN ACTIVE\n"
+        f"Legs: {len(legs)}\n"
+        f"Combo: {ticker}\n"
+        "Monitoring automatically.\n"
+        "No automated trades."
+    )
+
+
+# ==========================================================
+# SCREENSHOT SELECTED-LEG CAPTION
+# ==========================================================
+
+def parse_selected(text):
+
+    selected = {}
+
+    pattern = (
+        r"\b([A-Z][A-Z0-9/]{1,15})"
+        r"\s+(UP|DOWN|YES|NO)\b"
+    )
+
+    for asset, side in re.findall(
+        pattern,
+        text.upper()
+    ):
+
+        asset = asset.replace("/", "")
+
+        direction = (
+            "yes"
+            if side in ("UP", "YES")
+            else "no"
+        )
+
+        if (
+            asset in selected
+            and selected[asset] != direction
+        ):
+
+            raise ValueError(
+                "Conflicting selected directions"
+            )
+
+        selected[asset] = direction
+
+    return selected
+
+
+def register_screenshot_position(
+    engine,
+    chat,
+    session,
+    selected
+):
+
+    if not MIN_LEGS <= len(selected) <= MAX_LEGS:
+
+        engine["send"](
+            chat,
+            "UNVERIFIED | Select 2–21 legs."
         )
 
         return
 
     cards = session.get("cards", {})
 
-    eligible = []
+    missing = set(selected) - set(cards)
 
-    for row in cards.values():
-
-        timer = row.get("countdown")
-
-        if timer is None:
-            continue
-
-        remaining = timer - (
-            time.time() - row["received"]
-        )
-
-        if remaining >= MIN_SECONDS:
-            eligible.append(row)
-
-    if len(eligible) < size:
+    if missing:
 
         engine["send"](
             chat,
-            "DOOM V12.3 | NO VERIFIED COMBO\n"
-            f"Requested legs: {size}\n"
-            f"Eligible screenshot cards: "
-            f"{len(eligible)}\n"
-            "Countdown, coverage or freshness "
-            "requirements not met."
+            "UNVERIFIED | Missing screenshot "
+            "cards: " + ", ".join(sorted(missing))
         )
 
         return
 
-    # Original V12 analysis calls our stricter
-    # asset/strike/expiry matching function.
+    directory = engine["directory"]()
 
-    original(chat, size)
+    matched = engine["match_targets"](
+        session,
+        directory
+    )
+
+    legs = []
+    expiries = set()
+    found = set()
+
+    for ticker, market in matched.items():
+
+        asset = engine["asset_of"](ticker)
+
+        if asset not in selected:
+            continue
+
+        expiry = engine["epoch"](
+            market.get("close_time")
+        )
+
+        if expiry is None:
+            continue
+
+        if asset in found:
+
+            engine["send"](
+                chat,
+                "UNVERIFIED | Ambiguous contract."
+            )
+
+            return
+
+        found.add(asset)
+        expiries.add(expiry)
+
+        legs.append({
+            "ticker": ticker,
+            "side": selected[asset]
+        })
+
+    if found != set(selected):
+
+        engine["send"](
+            chat,
+            "UNVERIFIED | Could not match "
+            "every selected leg."
+        )
+
+        return
+
+    if len(expiries) != 1:
+
+        engine["send"](
+            chat,
+            "UNVERIFIED | Mixed expiry windows."
+        )
+
+        return
+
+    expiry = next(iter(expiries))
+
+    if expiry <= time.time():
+        return
+
+    with LOCK:
+
+        POSITIONS[chat] = {
+            "ticker": None,
+            "legs": legs,
+            "expiry": expiry,
+            "previous": {},
+            "cursor": 0,
+            "last_alert": 0,
+            "last_signal": "",
+            "registered": time.time()
+        }
+
+        save_positions()
+
+    engine["send"](
+        chat,
+        "DOOM V13 | GUARDIAN ACTIVE\n"
+        f"Selected legs: {len(legs)}\n"
+        "Contract matching completed.\n"
+        "Combo cash-out quote unavailable.\n"
+        "Monitoring automatically."
+    )
 
 
 # ==========================================================
-# AUTOMATIC IMAGE HANDLING
+# RISK CLASSIFICATION
 # ==========================================================
 
-def add_image_v123(engine, chat, file_id):
+def classify(rows, total, settled_losses=0):
+
+    if settled_losses:
+
+        return (
+            "SETTLED ADVERSE LEG",
+            "At least one registered leg "
+            "has settled against its direction."
+        )
+
+    crossings = [
+        row for row in rows
+        if row["crossing"]
+    ]
+
+    adverse = [
+        row for row in rows
+        if row["distance"] < 0
+    ]
+
+    weakening = [
+        row for row in rows
+        if row["weakening"]
+        and row["distance"] <= NEAR_STRIKE_PCT
+    ]
+
+    if crossings:
+
+        return (
+            "EXIT WARNING",
+            "Adverse reference-price strike "
+            "crossing detected."
+        )
+
+    if adverse:
+
+        return (
+            "EXIT WARNING",
+            "One or more monitored reference "
+            "prices are on the adverse side."
+        )
+
+    if weakening:
+
+        return (
+            "EXIT WARNING",
+            "A near-strike leg is weakening."
+        )
+
+    if len(rows) != total:
+
+        return (
+            "UNVERIFIED",
+            "Incomplete fresh price coverage."
+        )
+
+    if any(
+        row["distance"] <= NEAR_STRIKE_PCT
+        for row in rows
+    ):
+
+        return (
+            "CAUTION",
+            "At least one leg is near its strike."
+        )
+
+    return (
+        "STAY WATCH",
+        "All monitored reference prices are "
+        "currently favorable. Holding value "
+        "has not been established."
+    )
+
+
+# ==========================================================
+# CONTINUOUS POSITION MONITOR
+# ==========================================================
+
+def monitor_position(engine, chat, position):
+
+    remaining = int(
+        position["expiry"] - time.time()
+    )
+
+    if remaining <= 0:
+
+        with LOCK:
+
+            POSITIONS.pop(chat, None)
+            save_positions()
+
+        engine["send"](
+            chat,
+            "DOOM V13 | WINDOW ENDED\n"
+            "Final settlement not verified."
+        )
+
+        return
+
+    tickers = [
+        leg["ticker"]
+        for leg in position["legs"]
+    ]
+
+    # One batched request for all selected legs.
+
+    markets = engine["batch_markets"](
+        tickers
+    )
+
+    assets = sorted({
+        engine["asset_of"](ticker)
+        for ticker in tickers
+        if engine["asset_of"](ticker)
+    })
+
+    if assets:
+
+        cursor = position.get(
+            "cursor", 0
+        )
+
+        count = min(4, len(assets))
+
+        for index in range(count):
+
+            asset = assets[
+                (cursor + index)
+                % len(assets)
+            ]
+
+            try:
+                engine["fetch_price"](asset)
+            except Exception:
+                pass
+
+        position["cursor"] = (
+            cursor + count
+        ) % len(assets)
+
+    rows = []
+    settled_losses = 0
+    settled_wins = 0
+    unknown = []
+
+    for leg in position["legs"]:
+
+        ticker = leg["ticker"]
+
+        market = markets.get(ticker)
+
+        if not market:
+
+            unknown.append(ticker)
+            continue
+
+        result = market.get("result")
+
+        if result in ("yes", "no"):
+
+            if result != leg["side"]:
+                settled_losses += 1
+            else:
+                settled_wins += 1
+
+            continue
+
+        analysis = engine["analyze_market"](
+            market
+        )
+
+        if not analysis:
+
+            unknown.append(ticker)
+            continue
+
+        row = next(
+            (
+                item for item in analysis
+                if item["side"] == leg["side"]
+            ),
+            None
+        )
+
+        if not row:
+
+            unknown.append(ticker)
+            continue
+
+        source_time = number(
+            row.get("source_time")
+        )
+
+        distance = number(
+            row.get("distance_pct")
+        )
+
+        if (
+            source_time is None
+            or distance is None
+            or not -5 <= (
+                time.time() - source_time
+            ) <= PRICE_MAX_AGE
+        ):
+
+            unknown.append(ticker)
+            continue
+
+        previous = position[
+            "previous"
+        ].get(ticker)
+
+        crossing = False
+        weakening = False
+
+        if previous:
+
+            elapsed = (
+                source_time
+                - previous["time"]
+            )
+
+            if 0 < elapsed <= 60:
+
+                crossing = (
+                    previous["distance"] > 0
+                    and distance < 0
+                )
+
+                weakening = (
+                    previous["distance"]
+                    - distance
+                    >= WEAKENING_PCT
+                )
+
+        position["previous"][ticker] = {
+            "distance": distance,
+            "time": source_time
+        }
+
+        rows.append({
+            "ticker": ticker,
+            "asset": row["asset"],
+            "side": leg["side"],
+            "distance": distance,
+            "source_time": source_time,
+            "crossing": crossing,
+            "weakening": weakening
+        })
+
+    # Remove observations that became stale
+    # while the other legs were being processed.
+
+    rows = [
+        row for row in rows
+        if -5 <= (
+            time.time() - row["source_time"]
+        ) <= PRICE_MAX_AGE
+    ]
+
+    rows.sort(
+        key=lambda row: row["distance"]
+    )
+
+    total = len(tickers)
+
+    signal, reason = classify(
+        rows,
+        total - settled_wins,
+        settled_losses
+    )
+
+    combo_bid = None
+    bid_quantity = None
+
+    # Retrieve the actual combined orderbook
+    # only when a public combo ticker exists.
+
+    if position.get("ticker"):
+
+        try:
+
+            book = engine["orderbook"](
+                position["ticker"]
+            )
+
+            if book:
+
+                levels = book.get(
+                    "levels", {}
+                ).get("yes", [])
+
+                if levels:
+
+                    combo_bid, bid_quantity = (
+                        levels[0]
+                    )
+
+        except Exception:
+            pass
+
+    now = time.time()
+
+    remaining = max(
+        0,
+        int(position["expiry"] - now)
+    )
+
+    if remaining == 0:
+
+        with LOCK:
+
+            POSITIONS.pop(chat, None)
+            save_positions()
+
+        engine["send"](
+            chat,
+            "WINDOW ENDED | "
+            "Settlement unverified."
+        )
+
+        return
+
+    changed = (
+        signal != position["last_signal"]
+    )
+
+    due = (
+        now - position["last_alert"]
+        >= ALERT_INTERVAL
+    )
+
+    log(
+        "POSITION RISK",
+        signal=signal,
+        coverage=len(rows),
+        total=total,
+        remaining=remaining,
+        trading=False
+    )
+
+    if changed or due:
+
+        lines = [
+            "DOOM V13 | " + signal,
+            "",
+            f"Position: {total} legs",
+            f"Remaining: {remaining // 60}m "
+            f"{remaining % 60}s",
+            f"Fresh reference coverage: "
+            f"{len(rows)}/{total}",
+            f"Settled favorable: {settled_wins}",
+            "",
+            reason,
+            "",
+            "WEAKEST MONITORED LEGS"
+        ]
+
+        for row in rows[:5]:
+
+            direction = (
+                "UP"
+                if row["side"] == "yes"
+                else "DOWN"
+            )
+
+            lines.append(
+                f"{row['asset']} {direction} | "
+                f"{row['distance']:+.4f}%"
+            )
+
+            if row["crossing"]:
+                lines.append("Adverse crossing")
+
+            elif row["weakening"]:
+                lines.append("Weakening distance")
+
+        lines.extend([
+            "",
+            f"Combo bid snapshot: {combo_bid}",
+            f"Bid quantity: {bid_quantity}",
+            "Executable cash-out: unverified",
+            "Reference prices may differ "
+            "from settlement prices.",
+            "No automated trades."
+        ])
+
+        engine["send"](
+            chat,
+            "\n".join(lines)
+        )
+
+        position["last_alert"] = now
+        position["last_signal"] = signal
+
+    with LOCK:
+
+        if POSITIONS.get(chat) is position:
+            save_positions()
+
+
+def guardian_worker(engine):
+
+    log(
+        "GUARDIAN WORKER ONLINE",
+        interval=INTERVAL,
+        live=LIVE,
+        trading=False
+    )
+
+    while True:
+
+        with LOCK:
+
+            active = list(
+                POSITIONS.items()
+            )
+
+        for chat, position in active:
+
+            try:
+
+                monitor_position(
+                    engine,
+                    chat,
+                    position
+                )
+
+            except Exception as exc:
+
+                log(
+                    "MONITOR ERROR",
+                    error=type(exc).__name__
+                )
+
+                now = time.time()
+
+                if (
+                    now - position.get(
+                        "last_alert", 0
+                    ) >= ALERT_INTERVAL
+                ):
+
+                    engine["send"](
+                        chat,
+                        "DOOM V13 | UNVERIFIED\n"
+                        "Market data unavailable."
+                    )
+
+                    position["last_alert"] = now
+
+        time.sleep(INTERVAL)
+
+
+# ==========================================================
+# AUTOMATIC SCREENSHOT PROCESSING
+# ==========================================================
+
+def process_image(engine, base, message):
+
+    chat = str(
+        message["chat"]["id"]
+    )
+
+    photos = message.get("photo", [])
+
+    if photos:
+
+        file_id = photos[-1]["file_id"]
+
+    else:
+
+        file_id = message.get(
+            "document", {}
+        ).get("file_id")
+
+    if not file_id:
+        return
 
     with tempfile.TemporaryDirectory() as folder:
 
@@ -998,203 +978,114 @@ def add_image_v123(engine, chat, file_id):
             path.read_bytes()
         ).hexdigest()
 
-        now = time.time()
-
-        for key, stamp in list(
-            SEEN_IMAGES[chat].items()
-        ):
-
-            if now - stamp > SESSION_TTL:
-
-                SEEN_IMAGES[chat].pop(
-                    key, None
-                )
-
-        if digest in SEEN_IMAGES[chat]:
+        if IMAGE_HASHES.get(chat) == digest:
             return
 
-        result = read_screenshot_v123(path)
+        result = engine[
+            "read_screenshot"
+        ](path)
 
-        SEEN_IMAGES[chat][digest] = now
+        IMAGE_HASHES[chat] = digest
 
-    if not result["rows"]:
+    if not result.get("rows"):
 
         engine["send"](
             chat,
-            "No complete market cards recognized. "
-            "Send an original screenshot."
+            "UNVERIFIED | Screenshot market "
+            "recognition unsuccessful."
         )
 
         return
 
-    session = ingest_result(
+    session = base["ingest_result"](
         engine,
         chat,
         result
     )
 
-    screenshot_report(
+    caption = message.get(
+        "caption", ""
+    ).strip()
+
+    combo_match = re.search(
+        r"\bKX[A-Z0-9-]{10,250}\b",
+        caption.upper()
+    )
+
+    if combo_match:
+
+        register_combo(
+            engine,
+            chat,
+            combo_match.group(0)
+        )
+
+        return
+
+    try:
+
+        selected = parse_selected(caption)
+
+    except ValueError:
+
+        engine["send"](
+            chat,
+            "UNVERIFIED | Conflicting "
+            "selected directions."
+        )
+
+        return
+
+    if selected:
+
+        register_screenshot_position(
+            engine,
+            chat,
+            session,
+            selected
+        )
+
+        return
+
+    if chat in POSITIONS:
+
+        engine["send"](
+            chat,
+            "Screenshot received.\n"
+            "Guardian monitoring remains active."
+        )
+
+        return
+
+    base["screenshot_report"](
         engine,
         chat,
         session
     )
 
-    # Automatic analysis, no /analyze required.
-
-    engine["analyze_session"](
+    engine["send"](
         chat,
-        AUTO_SIZE
+        "UNVERIFIED | Selected position "
+        "not established.\n\n"
+        "Send your combo ticker or include "
+        "selected directions in the caption.\n"
+        "Example: BTC DOWN ETH UP SOL DOWN"
     )
 
 
 # ==========================================================
-# SHADOW SCREENSHOT FIXTURE TEST
+# TELEGRAM COMMAND ROUTING
 # ==========================================================
 
-def shadow_fixture_test(engine):
+def install_guardian(engine, base):
 
-    folder = Path(
-        os.getenv(
-            "DOOM_SHADOW_SCREENSHOT_DIR",
-            "/app/test-screenshots"
-        )
-    )
+    old_handle = engine["handle"]
 
-    if not folder.is_dir():
+    install_api_protection(engine)
 
-        log(
-            "SHADOW FIXTURES MISSING",
-            directory=str(folder)
-        )
+    load_positions()
 
-        return
-
-    paths = sorted(
-        path for path in folder.iterdir()
-        if path.is_file()
-        and path.suffix.lower() in {
-            ".png", ".jpg", ".jpeg", ".webp"
-        }
-    )[:MAX_IMAGES]
-
-    results = []
-
-    for path in paths:
-
-        try:
-
-            result = read_screenshot_v123(path)
-
-            results.append(result)
-
-            log(
-                "SHADOW OCR RESULT",
-                image=path.name,
-                countdown=result["countdown"],
-                rows=result["rows"]
-            )
-
-        except Exception as exc:
-
-            log(
-                "SHADOW OCR ERROR",
-                image=path.name,
-                error_type=type(exc).__name__
-            )
-
-    # Replay in descending countdown order.
-    # Historical images must never be treated
-    # as current trading opportunities.
-
-    results.sort(
-        key=lambda result: (
-            result["countdown"]
-            if result["countdown"] is not None
-            else -1
-        ),
-        reverse=True
-    )
-
-    chat = "shadow-local"
-
-    engine["SESSIONS"].pop(chat, None)
-    HISTORY.pop(chat, None)
-
-    for result in results:
-
-        ingest_result(
-            engine,
-            chat,
-            result
-        )
-
-    session = engine["SESSIONS"].get(chat)
-
-    if session:
-
-        screenshot_report(
-            engine,
-            chat,
-            session
-        )
-
-        log(
-            "SHADOW FIXTURE SUMMARY",
-            images=session["images"],
-            markets=len(session["cards"]),
-            events=session["events"],
-            live_entry=False,
-            trading=False
-        )
-
-
-# ==========================================================
-# GUARDIAN INTEGRATION
-# ==========================================================
-
-def install_v123(engine):
-
-    original_analyze = engine[
-        "analyze_session"
-    ]
-
-    original_handle = engine["handle"]
-
-    engine["VERSION"] = VERSION
-
-    engine["read_screenshot"] = (
-        read_screenshot_v123
-    )
-
-    engine["match_targets"] = (
-        lambda session, markets:
-        match_targets_v123(
-            engine,
-            session,
-            markets
-        )
-    )
-
-    engine["add_image"] = (
-        lambda chat, file_id:
-        add_image_v123(
-            engine,
-            chat,
-            file_id
-        )
-    )
-
-    engine["analyze_session"] = (
-        lambda chat, size:
-        analyze_v123(
-            engine,
-            original_analyze,
-            chat,
-            size
-        )
-    )
-
-    def handle_v123(message):
+    def handle(message):
 
         chat = str(
             message.get(
@@ -1205,26 +1096,112 @@ def install_v123(engine):
         if chat != engine["OWNER"]:
             return
 
+        document = message.get(
+            "document", {}
+        )
+
+        if (
+            message.get("photo")
+            or document.get(
+                "mime_type", ""
+            ).startswith("image/")
+        ):
+
+            process_image(
+                engine,
+                base,
+                message
+            )
+
+            return
+
         text = message.get(
             "text", ""
         ).strip()
 
-        if text.lower() == "/clear":
+        parts = text.split()
 
-            HISTORY.pop(chat, None)
-            SEEN_IMAGES.pop(chat, None)
+        if not parts:
+            return
 
-        original_handle(message)
+        command = parts[0].split(
+            "@"
+        )[0].lower()
 
-    engine["handle"] = handle_v123
+        if command == "/watch":
+
+            if len(parts) != 2:
+
+                engine["send"](
+                    chat,
+                    "Use /watch COMBO_TICKER"
+                )
+
+                return
+
+            register_combo(
+                engine,
+                chat,
+                parts[1]
+            )
+
+            return
+
+        if command == "/positions":
+
+            position = POSITIONS.get(chat)
+
+            if not position:
+
+                engine["send"](
+                    chat,
+                    "No monitored position."
+                )
+
+                return
+
+            engine["send"](
+                chat,
+                "GUARDIAN ACTIVE\n"
+                f"Legs: {len(position['legs'])}\n"
+                f"Latest: "
+                f"{position['last_signal']}"
+            )
+
+            return
+
+        if command == "/stopwatch":
+
+            with LOCK:
+
+                POSITIONS.pop(chat, None)
+                save_positions()
+
+            engine["send"](
+                chat,
+                "Guardian stopped."
+            )
+
+            return
+
+        old_handle(message)
+
+    engine["handle"] = handle
+
+    # Replace inherited Guardian worker.
+    # Do not start a second Telegram poller.
+
+    engine["guardian_worker"] = (
+        lambda: guardian_worker(engine)
+    )
+
+    engine["VERSION"] = VERSION
 
     log(
-        "V123 ENGINE INSTALLED",
-        automatic_analysis=True,
-        commodity_aliases=True,
-        countdown_detection=True,
-        sequential_comparison=True,
-        guardian=True,
+        "GUARDIAN INSTALLED",
+        shadow=not LIVE,
+        screenshot_analysis=True,
+        stay_exit_monitor=True,
         trading=False
     )
 
@@ -1232,193 +1209,119 @@ def install_v123(engine):
 
 
 # ==========================================================
-# BUILT-IN PARSER SELF TEST
+# SAFETY SELF TESTS
 # ==========================================================
 
 def self_test():
 
-    sample = """
-    7:58
-    15 min
-    1:51
-
-    WTI Oil 15 min
-    Price to beat Now
-    $76.48 $76.49
-    66%
-    34%
-
-    Brent Crude Oil 15 min
-    Price to beat Now
-    $82.96 $82.93
-    10%
-    90%
-
-    Natural Gas 15 min
-    Price to beat Now
-    $3.42863 $3.42276
-    8%
-    92%
-    """
-
-    result = parse_text(sample)
-
-    assert result["countdown"] == 111
-
-    rows = {
-        row["asset"]: row
-        for row in result["rows"]
+    assert parse_selected(
+        "BTC DOWN ETH UP SOL DOWN"
+    ) == {
+        "BTC": "no",
+        "ETH": "yes",
+        "SOL": "no"
     }
 
-    assert set(rows) == {
-        "WTI", "BRENT", "NATGAS"
-    }
-
-    assert rows["WTI"]["strike"] == "76.48"
-    assert rows["BRENT"]["strike"] == "82.96"
-    assert rows["NATGAS"]["strike"] == "3.42863"
-
-    assert rows["WTI"]["up"] == 66
-
-    old = {
-        "strike": "0.0473803",
-        "price": "0.0473946",
-        "up": 69,
-        "countdown": 123
-    }
-
-    new = {
-        "strike": "0.0473803",
-        "price": "0.0473938",
-        "up": 62,
-        "countdown": 102
-    }
-
-    events = compare_readings(old, new)
-
-    assert "UP DISTANCE WEAKENING" in events
-
-    assert (
-        "Displayed UP change -7pp"
-        in events
+    assert classify([], 17)[0] == (
+        "UNVERIFIED"
     )
 
-    log(
-        "PARSER SELF TEST PASSED",
-        aliases=True,
-        countdown=True,
-        sequential_comparison=True
-    )
+    adverse = [{
+        "distance": -0.1,
+        "crossing": True,
+        "weakening": True
+    }]
+
+    assert classify(
+        adverse, 17
+    )[0] == "EXIT WARNING"
+
+    favorable = [{
+        "distance": 0.2,
+        "crossing": False,
+        "weakening": False
+    }]
+
+    assert classify(
+        favorable, 1
+    )[0] == "STAY WATCH"
+
+    assert classify(
+        favorable, 17
+    )[0] == "UNVERIFIED"
+
+    log("GUARDIAN SELF TEST PASSED")
 
 
 # ==========================================================
-# LOAD EXISTING UNIFIED SCANNER
+# BOOT EXISTING UNIFIED SCANNER
 # ==========================================================
-
-def fetch_base():
-
-    delay = 5
-
-    while True:
-
-        try:
-
-            with urllib.request.urlopen(
-                BASE_URL,
-                timeout=40
-            ) as response:
-
-                return response.read().decode(
-                    "utf-8"
-                )
-
-        except Exception as exc:
-
-            log(
-                "BASE SOURCE RETRY",
-                error_type=type(exc).__name__
-            )
-
-            time.sleep(delay)
-
-            delay = min(
-                120,
-                delay * 2
-            )
-
 
 def main():
 
     self_test()
 
-    source = fetch_base()
+    source = fetch_source(BASE_URL)
 
-    required = [
-        "def load_guardian(",
-        "def shadow_test(",
-        "def boot_unified("
-    ]
+    # V12.3 hard-locks shadow mode.
+    # Replace only those two exact assignments.
 
-    if not all(
-        marker in source
-        for marker in required
-    ):
+    source = source.replace(
+        'os.environ["DOOM_SHADOW_MODE"] = "1"',
+        'os.environ["DOOM_SHADOW_MODE"] = '
+        '"0" if os.getenv("DOOM_V13_LIVE") '
+        '== "1" else "1"'
+    )
 
-        raise RuntimeError(
-            "V12.2 compatibility failure"
-        )
+    source = source.replace(
+        'os.environ["DOOM_UNIFIED_LIVE"] = "0"',
+        'os.environ["DOOM_UNIFIED_LIVE"] = '
+        '"1" if os.getenv("DOOM_V13_LIVE") '
+        '== "1" else "0"'
+    )
+
+    # Ensure both live flags were explicitly set.
+
+    os.environ["DOOM_V13_LIVE"] = (
+        "1" if LIVE else "0"
+    )
 
     base = {
-        "__name__": "doom_v122_base",
+        "__name__": "doom_v123_base",
         "__file__": "/app/doom.py"
     }
 
     exec(
         compile(
             source,
-            "doom_v122_base.py",
+            "doom_v123_base.py",
             "exec"
         ),
         base
     )
 
-    original_loader = base["load_guardian"]
+    original_install = base["install_v123"]
 
-    def load_guardian_upgrade():
+    def upgraded_install(engine):
 
-        engine = original_loader()
+        engine = original_install(engine)
 
-        return install_v123(engine)
+        return install_guardian(
+            engine,
+            base
+        )
 
-    def fixture_runner():
+    base["install_v123"] = upgraded_install
 
-        engine = base.get("ENGINE")
-
-        if engine:
-
-            shadow_fixture_test(engine)
-
-    base["VERSION_UNIFIED"] = VERSION
-
-    base["load_guardian"] = (
-        load_guardian_upgrade
-    )
-
-    base["shadow_test"] = fixture_runner
-
-    # Keep scanner execution in its original
-    # namespace and retain the existing hooks.
-
-    base["__name__"] = "__main__"
+    base["VERSION"] = VERSION
 
     log(
         "STARTUP",
-        shadow=True,
-        telegram_pollers=0,
+        shadow=not LIVE,
         trading=False
     )
 
-    base["boot_unified"]()
+    base["main"]()
 
 
 if __name__ == "__main__":
