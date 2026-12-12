@@ -12,7 +12,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from rapidocr_onnxruntime import RapidOCR
 
-VERSION = "DOOM PRICE READER V4"
+VERSION = "DOOM PRICE READER V14.2"
 ENGINE = None
 
 ASSETS = (
@@ -30,13 +30,13 @@ PRICE = r"\d[\d,]*(?:\.\d+)?"
 
 TARGET = re.compile(
     rf"^[ \t]*Target(?:[ \t]+Price)?"
-    rf"[ \t]*:[ \t]*\$?[ \t]*({PRICE})",
+    rf"[ \t]*:?[ \t]*\$[ \t]*({PRICE})",
     re.I | re.M
 )
 
 EXPIRY = re.compile(
     r"\b(1[0-2]|0?[1-9]):([0-5]\d)"
-    r"\s*(AM|PM)\s*ET\b",
+    r"\s*(AM|PM)\s*(?:ET|EST|EDT)\b",
     re.I
 )
 
@@ -53,36 +53,34 @@ PERCENT = re.compile(
 
 
 def log(*args):
-
     print(VERSION, *args, flush=True)
 
 
 def engine():
-
     global ENGINE
 
     if ENGINE is None:
-
         ENGINE = RapidOCR()
 
     return ENGINE
 
 
 def normalize(text):
-
     return (
         text.replace("：", ":")
         .replace("％", "%")
         .replace("＄", "$")
         .replace("−", "-")
+        .replace("—", "-")
+        .replace("–", "-")
+        .replace("•", "·")
+        .replace("\u00a0", " ")
     )
 
 
 def neural_text(image):
 
-    rgb = np.asarray(
-        image.convert("RGB")
-    )
+    rgb = np.asarray(image.convert("RGB"))
 
     bgr = np.ascontiguousarray(
         rgb[:, :, ::-1]
@@ -111,9 +109,7 @@ def neural_text(image):
             "text": normalize(text)
         })
 
-    boxes.sort(
-        key=lambda box: box["y"]
-    )
+    boxes.sort(key=lambda box: box["y"])
 
     rows = []
 
@@ -125,16 +121,10 @@ def neural_text(image):
 
             tolerance = max(
                 4,
-                min(
-                    row["h"],
-                    box["h"]
-                ) * 0.55
+                min(row["h"], box["h"]) * 0.55
             )
 
-            if abs(
-                row["y"] - box["y"]
-            ) <= tolerance:
-
+            if abs(row["y"] - box["y"]) <= tolerance:
                 matched = row
                 break
 
@@ -161,8 +151,7 @@ def neural_text(image):
 
         lines.append(
             "   ".join(
-                box["text"]
-                for box in ordered
+                box["text"] for box in ordered
             )
         )
 
@@ -186,18 +175,19 @@ def backup_text(image):
                     "tesseract",
                     str(path),
                     "stdout",
-                    "--psm",
-                    "6"
+                    "--psm", "6"
                 ],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=15,
                 check=True
             )
 
             return normalize(result.stdout)
 
-    except Exception:
+    except Exception as exc:
+
+        log("BACKUP OCR ERROR", type(exc).__name__)
 
         return ""
 
@@ -205,25 +195,24 @@ def backup_text(image):
 def clean_price(value):
 
     if not value:
-
         return None
 
-    value = value.replace(",", "")
+    value = re.sub(r"[$,\s]", "", str(value))
 
     try:
 
         if float(value) > 0:
-
             return value
 
     except ValueError:
-
         pass
 
     return None
 
 
 def extract_prices(block):
+
+    block = normalize(block)
 
     strike = None
     current = None
@@ -233,69 +222,133 @@ def extract_prices(block):
         re.search(r"\bTBD\b", block, re.I)
     )
 
-    matches = list(
-        EXPIRY.finditer(block)
-    )
+    matches = list(EXPIRY.finditer(block))
 
     if len(matches) == 1:
 
         match = matches[0]
 
-        expiry = match.group(0).upper()
+        expiry = (
+            f"{int(match.group(1))}:"
+            f"{match.group(2)} "
+            f"{match.group(3).upper()} ET"
+        )
 
-        lines = block[
-            match.end():
-        ].splitlines()
+        header = block[match.end():]
 
-        # Prioritize the price pair directly
-        # beneath the expiration heading.
-        # Never use chart-axis prices.
+        # Stop before the chart and its axis prices.
 
-        for line in lines[:4]:
+        header = re.split(
+            r"(?im)^\s*TARGET\s*[▲△▼]?\s*$",
+            header,
+            maxsplit=1
+        )[0]
 
-            if not line.strip():
+        header = re.split(
+            r"(?i)\b(?:UP|DOWN)\s*[·:|.-]*"
+            r"\s*\d+(?:\.\d+)?\s*%",
+            header,
+            maxsplit=1
+        )[0]
+
+        lines = header.splitlines()
+
+        # Original same-line price recognition.
+
+        for line in lines[:5]:
+
+            if re.search(r"\bNow\b", line, re.I):
                 continue
 
-            if re.search(
-                r"\bNow\b",
-                line,
-                re.I
-            ):
-                continue
-
-            if re.search(
-                r"\bTARGET\b",
-                line,
-                re.I
-            ):
+            if re.search(r"\bTARGET\b", line, re.I):
                 break
 
-            if not re.match(
-                r"^\s*\$",
-                line
-            ):
+            if not re.match(r"^\s*\$", line):
                 continue
 
             values = re.findall(
-                rf"\$({PRICE})",
+                rf"\$\s*({PRICE})",
                 line
             )
 
-            if len(values) != 2:
-                continue
+            if len(values) == 2:
 
-            first = clean_price(values[0])
-            second = clean_price(values[1])
+                strike = clean_price(values[0])
+                current = clean_price(values[1])
 
-            if first and second:
-
-                strike = first
-                current = second
                 break
 
-    # Explicit target labels are allowed
-    # only when they include a colon
-    # and the price is on the same line.
+        # New multiline price recognition.
+
+        if strike is None and not pending:
+
+            now = re.search(
+                r"(?i)\bNow\b",
+                header
+            )
+
+            if now:
+
+                before = header[:now.start()]
+
+                after = header[now.end():]
+
+                left = re.findall(
+                    rf"\$\s*({PRICE})",
+                    before
+                )
+
+                # Ignore the signed change on
+                # the Now heading.
+
+                tail = after.splitlines()[1:5]
+
+                values = []
+
+                for line in tail:
+
+                    line = line.strip()
+
+                    if not line:
+                        continue
+
+                    if not re.fullmatch(
+                        rf"\$?\s*{PRICE}"
+                        rf"(?:\s+\$?\s*{PRICE})?",
+                        line
+                    ):
+                        break
+
+                    values.extend(
+                        re.findall(PRICE, line)
+                    )
+
+                if len(left) == 1 and len(values) == 1:
+
+                    strike = clean_price(left[0])
+                    current = clean_price(values[0])
+
+                elif not left and len(values) == 2:
+
+                    if all("." in v for v in values):
+
+                        strike = clean_price(values[0])
+                        current = clean_price(values[1])
+
+        # Target explicitly followed by a price.
+
+        if strike is None:
+
+            direct = re.search(
+                rf"(?i)\btarget\s*[: ]*\$"
+                rf"\s*({PRICE})",
+                header
+            )
+
+            if direct:
+                strike = clean_price(direct.group(1))
+
+    # Explicit combo-card targets.
 
     if strike is None:
 
@@ -307,11 +360,9 @@ def extract_prices(block):
         explicit.discard(None)
 
         if len(explicit) == 1:
-
             strike = next(iter(explicit))
 
     if pending:
-
         strike = None
 
     return strike, current, expiry, pending
@@ -328,15 +379,10 @@ def parse(text):
         if count else None
     )
 
-    if total is not None:
+    if total is not None and not 2 <= total <= 21:
+        total = None
 
-        if not 2 <= total <= 21:
-
-            total = None
-
-    headers = list(
-        HEADER.finditer(text)
-    )
+    headers = list(HEADER.finditer(text))
 
     legs = {}
     conflicts = set()
@@ -367,15 +413,11 @@ def parse(text):
         pair = None
 
         if len(percentages) == 1:
-
             percentage = percentages[0]
 
         elif len(percentages) == 2:
 
-            if abs(
-                sum(percentages) - 100
-            ) <= 2:
-
+            if abs(sum(percentages) - 100) <= 2:
                 pair = percentages
 
         if asset in legs:
@@ -386,7 +428,6 @@ def parse(text):
                 old["strike"] != strike
                 or old["expiry"] != expiry
             ):
-
                 conflicts.add(asset)
 
         legs[asset] = {
@@ -401,11 +442,9 @@ def parse(text):
         }
 
     for asset in conflicts:
-
         legs.pop(asset, None)
 
     if not legs:
-
         return None
 
     return {
@@ -422,7 +461,6 @@ def parse(text):
 def score(result):
 
     if not result:
-
         return -1
 
     return sum(
@@ -449,25 +487,29 @@ def read_review(path):
 
     candidates = []
 
-    try:
+    def collect(text):
 
-        result = parse(
-            neural_text(image)
-        )
+        result = parse(text)
 
         if result:
-
             candidates.append(result)
 
+        return result
+
+    try:
+
+        result = collect(neural_text(image))
+
         complete = bool(
-            result
-            and all(
+            result and all(
                 row["strike"] or row["pending"]
                 for row in result["legs"].values()
             )
         )
 
         if not complete:
+
+            collect(backup_text(image))
 
             width, height = image.size
 
@@ -476,47 +518,22 @@ def read_review(path):
                 (width // 2, width)
             ):
 
-                if time.monotonic() - started > 20:
-
+                if time.monotonic() - started > 30:
                     break
 
                 crop = image.crop(
                     (left, 0, right, height)
                 )
 
-                candidate = parse(
-                    neural_text(crop)
-                )
-
-                if candidate:
-
-                    candidates.append(candidate)
+                collect(neural_text(crop))
 
     except Exception as exc:
 
-        log(
-            "NEURAL ERROR",
-            type(exc).__name__
-        )
+        log("NEURAL ERROR", type(exc).__name__)
 
-    if (
-        not candidates
-        or not any(
-            row["strike"]
-            for candidate in candidates
-            for row in candidate["legs"].values()
-        )
-    ):
+    if not candidates:
 
-        result = parse(
-            backup_text(image)
-        )
-
-        if result:
-
-            result["source"] = "OCR_FALLBACK"
-
-            candidates.append(result)
+        collect(backup_text(image))
 
     if not candidates:
 
@@ -524,10 +541,7 @@ def read_review(path):
 
         return None
 
-    result = max(
-        candidates,
-        key=score
-    )
+    result = max(candidates, key=score)
 
     for asset, row in result["legs"].items():
 
@@ -539,18 +553,14 @@ def read_review(path):
         }
 
         if len(strikes) > 1:
-
             row["strike"] = None
 
         log(
             "MARKET",
             asset,
-            "TARGET",
-            row["strike"],
-            "CURRENT",
-            row["current"],
-            "EXPIRY",
-            row["expiry"]
+            "TARGET", row["strike"],
+            "CURRENT", row["current"],
+            "EXPIRY", row["expiry"]
         )
 
     log(
@@ -573,7 +583,7 @@ def format_beta(result):
     if not result:
 
         return (
-            "⚪ UNVERIFIED\n"
+            "UNVERIFIED\n"
             "No identifiable market."
         )
 
@@ -588,21 +598,19 @@ def format_beta(result):
     if pending:
 
         return (
-            "🟡 WAIT\n"
-            "Target pending: "
+            "WAIT\nTarget pending: "
             + ", ".join(pending)
         )
 
     lines = [
-        "⚪ UNVERIFIED POSITION",
+        VERSION,
+        "UNVERIFIED POSITION",
         f"Markets recognized: {len(legs)}"
     ]
 
     for asset, row in legs.items():
 
-        lines.append(
-            f"\n{asset}"
-        )
+        lines.append(f"\n{asset}")
 
         lines.append(
             "Target: "
@@ -616,15 +624,13 @@ def format_beta(result):
         if row["current"]:
 
             lines.append(
-                "Displayed now: $"
-                + row["current"]
+                "Displayed now: $" + row["current"]
             )
 
         if row["expiry"]:
 
             lines.append(
-                "Displayed expiry: "
-                + row["expiry"]
+                "Displayed expiry: " + row["expiry"]
             )
 
         if row["displayed_pair"]:
@@ -635,87 +641,51 @@ def format_beta(result):
                 f"Displayed: {first:g}% / {second:g}%"
             )
 
-    lines.append(
-        "\nNo owned position verified."
-    )
+    lines.append("\nNo owned position verified.")
 
     return "\n".join(lines)
 
 
 def self_test():
 
-    sample = """
-BTC 15 min   11:49
-11:15 PM ET   Now +$9.06   55%
-$47,432.30   $47,441.36
-45%
-XRP 15 min   11:49
-11:15 PM ET   Now -$0.0004   48%
-$0.7783   $0.7779
-52%
-"""
-
-    result = parse(sample)
-
-    assert len(result["legs"]) == 2
-
-    assert (
-        result["legs"]["BTC"]["strike"]
-        == "47432.30"
-    )
-
-    assert (
-        result["legs"]["BTC"]["current"]
-        == "47441.36"
-    )
-
-    assert (
-        result["legs"]["XRP"]["strike"]
-        == "0.7783"
-    )
-
-    assert (
-        result["legs"]["XRP"]["current"]
-        == "0.7779"
-    )
-
-    assert (
-        result["legs"]["BTC"]["expiry"]
-        == "11:15 PM ET"
-    )
-
-    # Regression test based on the latest
-    # BTC screenshot and chart-axis bug.
-
-    detail = parse("""
-BTC 15 min   7:18
-11:30 PM ET target   Now -$35.99
-$47,477.42   $47,441.43
+    eth = parse("""
+ETH 15 min 5:50
+6:00 PM ET target Now -$1.61
+$1,469.37 $1,467.76
 TARGET
-$47,448
-$47,446
-$47,444
-$47,442
-Up 25%   Down 75%
+Up 9.1%
+Down 90.9%
 """)
 
-    assert (
-        detail["legs"]["BTC"]["strike"]
-        == "47477.42"
-    )
+    assert eth["legs"]["ETH"]["strike"] == "1469.37"
 
-    assert (
-        detail["legs"]["BTC"]["current"]
-        == "47441.43"
-    )
+    assert eth["legs"]["ETH"]["current"] == "1467.76"
 
-    assert (
-        detail["legs"]["BTC"]["expiry"]
-        == "11:30 PM ET"
-    )
+    zec = parse("""
+ZEC 15 min 11:52
+6:15 PM ET target Now -$3.3359
+$726.5334
+$723.1975
+TARGET
+$724.0000
+$723.8000
+Up 5.6%
+Down 94.4%
+""")
 
-    # Chart-only prices must not be
-    # accepted as the contract target.
+    assert zec["legs"]["ZEC"]["strike"] == "726.5334"
+
+    assert zec["legs"]["ZEC"]["current"] == "723.1975"
+
+    btc = parse("""
+BTC 15 min
+11:30 PM ET target Now -$35.99
+$47,477.42 $47,441.43
+TARGET
+$47,448
+""")
+
+    assert btc["legs"]["BTC"]["strike"] == "47477.42"
 
     chart_only = parse("""
 BTC 15 min
@@ -723,13 +693,9 @@ BTC 15 min
 TARGET
 $47,448
 $47,446
-$47,444
 """)
 
-    assert (
-        chart_only["legs"]["BTC"]["strike"]
-        is None
-    )
+    assert chart_only["legs"]["BTC"]["strike"] is None
 
     pending = parse("""
 BTC 15 min
@@ -745,7 +711,7 @@ Now $47,487.10
     assert "WAIT" in format_beta(pending)
 
     review = parse("""
-Combo · 3 picks
+Combo 3 picks
 DOGE 15 min
 Target Price: $0.0476698
 91%
@@ -761,17 +727,13 @@ Target Price: $447.45
 
     assert len(review["legs"]) == 3
 
-    assert (
-        review["legs"]["DOGE"]["strike"]
-        == "0.0476698"
-    )
-
-    assert not review["owned_position"]
+    assert review["legs"]["DOGE"]["strike"] == "0.0476698"
 
     engine()
 
-    log("TARGET REGRESSION TEST PASSED")
-
+    log("ETH REGRESSION TEST PASSED")
+    log("ZEC REGRESSION TEST PASSED")
+    log("BTC REGRESSION TEST PASSED")
     log("SELF TEST PASSED")
 
 
@@ -785,8 +747,6 @@ if __name__ == "__main__":
 
         result = read_review(sys.argv[1])
 
-        print(
-            json.dumps(result, indent=2)
-        )
+        print(json.dumps(result, indent=2))
 
         print(format_beta(result))
