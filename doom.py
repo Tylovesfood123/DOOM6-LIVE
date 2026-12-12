@@ -1,75 +1,40 @@
 # ==========================================================
-# DOOM V13.2 - REPAIRED SCREENSHOT GUARDIAN
-# Direct V13 integration
-# Automatic screenshot recognition
-# Shadow mode only
+# DOOM V13.2 - AUTOMATIC POSITION GUARDIAN
+# Existing scanner and screenshot engine
+# Shadow testing only
 # No automated trading
 # ==========================================================
 
 import os
-import re
 import time
 import json
 import tempfile
-import subprocess
 import urllib.request
 
 from pathlib import Path
 from decimal import Decimal
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
-VERSION = "DOOM V13.2 REPAIRED"
+VERSION = "DOOM V13.2 AUTO GUARDIAN"
+
+BASE_COMMIT = (
+    "48b01b11f9a5f2d5a1bd25e9f4e05336493600a7"
+)
 
 BASE_URL = (
     "https://raw.githubusercontent.com/"
     "Tylovesfood123/DOOM6-LIVE/"
-    "doom-v13-stay-exit/doom.py"
+    + BASE_COMMIT + "/doom.py"
 )
 
 os.environ["DOOM_SHADOW_MODE"] = "1"
 os.environ["DOOM_V13_LIVE"] = "0"
 os.environ["DOOM_UNIFIED_LIVE"] = "0"
 
-ASSETS = {
-    "BTC", "ETH", "SOL", "XRP",
-    "DOGE", "BNB", "HYPE", "NEAR",
-    "ZEC", "ADA", "AVAX", "LTC",
-    "GOLD", "SILVER", "WTI",
-    "BRENT", "NATGAS", "COPPER"
-}
-
-ALIASES = {
-    "BITCOIN": "BTC",
-    "ETHEREUM": "ETH",
-    "SOLANA": "SOL",
-    "DOGECOIN": "DOGE",
-    "WTI OIL": "WTI",
-    "BRENT CRUDE OIL": "BRENT",
-    "NATURAL GAS": "NATGAS"
-}
-
-COMBO = re.compile(
-    r"(?i)\b(\d{1,2})\s*MARKET\s*COMBO\b"
-)
-
-HEADING = re.compile(
-    r"(?i)Your\s+picks"
-)
-
-HEADER = re.compile(
-    r"(?im)^[ \t]*([A-Z][A-Z0-9 /]{1,30}?)"
-    r"[ \t]*15[ \t]*min\b"
-)
-
-TARGET = re.compile(
-    r"(?im)^[ \t]*"
-    r"(?:(No|Yes)[ \t]*[·•.:|-]?[ \t]*)?"
-    r"Target[ \t]+Price[ \t]*:[ \t]*\$?[ \t]*"
-    r"(\d[\d,]*(?:\.\d+)?)"
-)
-
-PERCENT = re.compile(
-    r"(\d+(?:\.\d+)?)\s*%"
-)
+MIN_REMAINING = 30
+MAX_TIMER_DRIFT = 25
+MAX_LEGS = 21
 
 
 def log(event, **data):
@@ -82,446 +47,285 @@ def log(event, **data):
     )
 
 
-# ==========================================================
-# NORMALIZATION
-# ==========================================================
+def reject(reason):
 
-def normalize_asset(value):
-
-    value = " ".join(
-        value.upper().split()
-    )
-
-    return ALIASES.get(
-        value,
-        value.replace(" ", "").replace("/", "")
-    )
-
-
-def extract_countdown(text):
-
-    values = set()
-
-    for match in re.finditer(
-        r"15\s*min\s+(\d{1,2}):([0-5]\d)\b",
-        text,
-        re.I
-    ):
-
-        seconds = (
-            int(match.group(1)) * 60
-            + int(match.group(2))
-        )
-
-        if 0 < seconds <= 900:
-            values.add(seconds)
-
-    return (
-        next(iter(values))
-        if len(values) == 1
-        else None
-    )
-
-
-def extract_window(text):
-
-    values = set()
-
-    for match in re.finditer(
-        r"(?i)\b(\d{1,2}):([0-5]\d)"
-        r"\s*(AM|PM)\s*ET\s*target",
-        text
-    ):
-
-        hour = int(match.group(1))
-        minute = int(match.group(2))
-        period = match.group(3).upper()
-
-        if 1 <= hour <= 12:
-
-            values.add(
-                f"{hour}:{minute:02d} {period} ET"
-            )
-
-    return (
-        next(iter(values))
-        if len(values) == 1
-        else None
-    )
+    return None, reason
 
 
 # ==========================================================
-# AUTOMATIC COMBO PARSER
+# VERIFY COMPLETE SCREENSHOT
 # ==========================================================
 
-def parse_picks(text):
+def validate_screenshot(result):
 
-    text = text.replace("−", "-")
-    text = text.replace("PMET", "PM ET")
-    text = text.replace("AMET", "AM ET")
+    if not result:
+        return reject("Screenshot not recognized")
 
-    heading = HEADING.search(text)
-
-    totals = {
-        int(match.group(1))
-        for match in COMBO.finditer(text)
-    }
-
-    total = (
-        next(iter(totals))
-        if len(totals) == 1
-        else None
-    )
-
-    if total is not None:
-
-        if not 2 <= total <= 21:
-            total = None
-
-    countdown = extract_countdown(text)
-    window = extract_window(text)
-
-    # Recover screenshot layout when
-    # Tesseract misses the heading.
-
-    if not heading:
-
-        if (
-            total is None
-            or len(TARGET.findall(text)) < 2
-        ):
-            return None
-
-    body = (
-        text[heading.end():]
-        if heading
-        else text
-    )
-
-    combo = COMBO.search(body)
-
-    if combo:
-        body = body[:combo.start()]
-
-    headers = list(
-        HEADER.finditer(body)
-    )
-
-    legs = {}
-    conflicts = set()
-
-    for index, header in enumerate(headers):
-
-        asset = normalize_asset(
-            header.group(1)
-        )
-
-        if asset not in ASSETS:
-            continue
-
-        end = (
-            headers[index + 1].start()
-            if index + 1 < len(headers)
-            else len(body)
-        )
-
-        block = body[header.end():end]
-
-        targets = list(
-            TARGET.finditer(block)
-        )
-
-        if len(targets) != 1:
-            continue
-
-        target = targets[0]
-
-        strike = target.group(2).replace(
-            ",", ""
-        )
-
-        try:
-
-            if Decimal(strike) <= 0:
-                continue
-
-        except Exception:
-            continue
-
-        direction = (
-            target.group(1) or ""
-        ).lower()
-
-        # Missing direction is not verified.
-
-        side = (
-            direction
-            if direction in ("yes", "no")
-            else "unknown"
-        )
-
-        percentages = PERCENT.findall(
-            block[target.end():]
-        )
-
-        percentage = None
-
-        if len(percentages) == 1:
-
-            value = float(percentages[0])
-
-            if 0 <= value <= 100:
-                percentage = value
-
-        row = {
-            "asset": asset,
-            "side": side,
-            "strike": strike,
-            "percentage": percentage
-        }
-
-        if asset in legs:
-
-            previous = legs[asset]
-
-            if (
-                Decimal(previous["strike"])
-                != Decimal(strike)
-                or previous["side"] != side
-            ):
-
-                conflicts.add(asset)
-
-        legs[asset] = row
-
-    for asset in conflicts:
-        legs.pop(asset, None)
-
-    return {
-        "total": total,
-        "countdown": countdown,
-        "window": window,
-        "heading_detected": bool(heading),
-        "legs": legs,
-        "conflicts": sorted(conflicts)
-    }
-
-
-# ==========================================================
-# OCR ENGINE
-# ==========================================================
-
-def read_image(path):
-
-    results = []
-
-    for mode in ("6", "11", "3"):
-
-        try:
-
-            output = subprocess.run(
-                [
-                    "tesseract",
-                    str(path),
-                    "stdout",
-                    "--psm", mode
-                ],
-                capture_output=True,
-                text=True,
-                timeout=12,
-                check=True
-            )
-
-            parsed = parse_picks(
-                output.stdout
-            )
-
-            if parsed is not None:
-                results.append(parsed)
-
-        except Exception as exc:
-
-            log(
-                "OCR ERROR",
-                error=type(exc).__name__
-            )
-
-    if not results:
-        return None
-
-    def consensus(field):
-
-        values = {
-            row[field]
-            for row in results
-            if row.get(field) is not None
-        }
-
-        return (
-            next(iter(values))
-            if len(values) == 1
-            else None
-        )
-
-    candidates = {}
-    conflicts = set()
-
-    for result in results:
-
-        conflicts.update(
-            result["conflicts"]
-        )
-
-        for asset, row in result["legs"].items():
-
-            candidates.setdefault(
-                asset, []
-            ).append(row)
-
-    legs = {}
-
-    for asset, rows in candidates.items():
-
-        strikes = {
-            Decimal(row["strike"])
-            for row in rows
-        }
-
-        if len(strikes) != 1:
-            continue
-
-        if asset in conflicts:
-            continue
-
-        row = dict(rows[0])
-
-        directions = {
-            item["side"]
-            for item in rows
-        }
-
-        row["side"] = (
-            next(iter(directions))
-            if len(rows) >= 2
-            and len(directions) == 1
-            else "unknown"
-        )
-
-        percentages = {
-            item["percentage"]
-            for item in rows
-            if item["percentage"] is not None
-        }
-
-        row["percentage"] = (
-            next(iter(percentages))
-            if len(percentages) == 1
-            else None
-        )
-
-        row["ocr_confirmed"] = len(rows) >= 2
-
-        legs[asset] = row
-
-    return {
-        "total": consensus("total"),
-        "countdown": consensus("countdown"),
-        "window": consensus("window"),
-        "legs": legs,
-        "passes": len(results),
-        "received": time.time()
-    }
-
-
-# ==========================================================
-# SCREENSHOT REPORT
-# ==========================================================
-
-def report(engine, chat, result):
-
-    total = result["total"]
-    legs = result["legs"]
-
-    ranked = sorted(
-        legs.values(),
-        key=lambda row: (
-            row["percentage"]
-            if row["percentage"] is not None
-            else 101
-        )
-    )
-
-    lines = [
-        "DOOM V13.2 | UNVERIFIED",
-        "",
-        f"Recognized: {len(legs)}/{total or '?'}"
-    ]
-
-    timer = result.get("countdown")
-
-    if timer is not None:
-
-        lines.append(
-            f"Screenshot timer: "
-            f"{timer // 60}:"
-            f"{timer % 60:02d}"
-        )
-
+    total = result.get("total")
+    legs = result.get("legs", {})
+    countdown = result.get("countdown")
     window = result.get("window")
 
-    if window:
+    if not isinstance(total, int):
+        return reject("Unknown combo size")
 
-        lines.append(
-            f"Displayed expiry: {window}"
+    if not 2 <= total <= MAX_LEGS:
+        return reject("Invalid combo size")
+
+    if len(legs) != total:
+        return reject(
+            f"Only {len(legs)}/{total} legs visible"
         )
 
-    if ranked:
+    if countdown is None:
+        return reject("Countdown not verified")
 
-        weakest = ranked[0]
+    if not MIN_REMAINING <= countdown <= 900:
+        return reject("Insufficient remaining time")
 
-        if weakest["percentage"] is not None:
+    if not window:
+        return reject("Expiry window not verified")
 
-            lines.append(
-                f"Lowest displayed percentage: "
-                f"{weakest['asset']} "
-                f"{weakest['percentage']:g}%"
+    for asset, row in legs.items():
+
+        if row.get("side") not in ("yes", "no"):
+            return reject(
+                f"{asset} direction unverified"
             )
 
-    if total and len(legs) < total:
+        if not row.get("ocr_confirmed"):
+            return reject(
+                f"{asset} OCR confirmation missing"
+            )
 
-        lines.append(
-            f"Missing legs: {total - len(legs)}"
+        try:
+
+            if Decimal(row["strike"]) <= 0:
+                return reject("Invalid strike")
+
+        except Exception:
+            return reject("Invalid strike")
+
+    return legs, None
+
+
+# ==========================================================
+# VERIFY LIVE CONTRACT MATCH
+# ==========================================================
+
+def strike_matches(displayed, actual):
+
+    try:
+
+        expected = Decimal(str(displayed))
+        observed = Decimal(str(actual))
+
+        if not expected.is_finite():
+            return False
+
+        if not observed.is_finite():
+            return False
+
+        precision = expected.as_tuple().exponent
+
+        tolerance = (
+            Decimal(10) ** precision
+        ) / Decimal(2)
+
+        return (
+            abs(expected - observed)
+            <= tolerance
         )
 
-    unknown = sum(
-        row["side"] == "unknown"
-        for row in legs.values()
+    except Exception:
+
+        return False
+
+
+def match_position(engine, result, received):
+
+    selected, error = validate_screenshot(result)
+
+    if error:
+        return reject(error)
+
+    expected_expiry = (
+        received + result["countdown"]
     )
 
-    if unknown:
+    if expected_expiry - time.time() < MIN_REMAINING:
+        return reject("Screenshot too late")
 
-        lines.append(
-            f"Unverified directions: {unknown}"
+    contracts = []
+    expiries = set()
+
+    for asset, row in selected.items():
+
+        data = engine["kalshi"](
+            "/markets",
+            {
+                "series_ticker": (
+                    "KX" + asset + "15M"
+                ),
+                "status": "open",
+                "limit": 100
+            }
         )
 
-    lines.extend([
-        "",
-        "Live position: UNVERIFIED",
-        "Cash-out: UNVERIFIED",
-        "No automated trades."
-    ])
+        if not isinstance(data, dict):
+            return reject(
+                f"{asset} market unavailable"
+            )
+
+        if data.get("cursor"):
+            return reject(
+                f"{asset} incomplete market search"
+            )
+
+        matches = []
+
+        for market in data.get("markets", []):
+
+            ticker = market.get("ticker", "")
+
+            if engine["asset_of"](ticker) != asset:
+                continue
+
+            if not engine["active_market"](market):
+                continue
+
+            if market.get("cap_strike") is not None:
+                continue
+
+            if not strike_matches(
+                row["strike"],
+                market.get("floor_strike")
+            ):
+                continue
+
+            expiry = engine["epoch"](
+                market.get("close_time")
+            )
+
+            if expiry is None:
+                continue
+
+            if abs(
+                expiry - expected_expiry
+            ) > MAX_TIMER_DRIFT:
+                continue
+
+            displayed_window = datetime.fromtimestamp(
+                expiry,
+                ZoneInfo("America/New_York")
+            ).strftime(
+                "%I:%M %p ET"
+            ).lstrip("0")
+
+            if displayed_window != result["window"]:
+                continue
+
+            matches.append((ticker, expiry))
+
+        if len(matches) != 1:
+            return reject(
+                f"{asset} contract not uniquely verified"
+            )
+
+        ticker, expiry = matches[0]
+
+        expiries.add(expiry)
+
+        contracts.append({
+            "ticker": ticker,
+            "side": row["side"]
+        })
+
+    if len(expiries) != 1:
+        return reject("Mixed expiry windows")
+
+    expiry = next(iter(expiries))
+
+    if expiry - time.time() < MIN_REMAINING:
+        return reject("Contract window ending")
+
+    return {
+        "ticker": None,
+        "legs": contracts,
+        "expiry": expiry,
+        "previous": {},
+        "cursor": 0,
+        "last_alert": 0,
+        "last_signal": "",
+        "registered": time.time()
+    }, None
+
+
+# ==========================================================
+# REGISTER WITH EXISTING GUARDIAN
+# ==========================================================
+
+def register_position(
+    engine,
+    guardian,
+    chat,
+    result,
+    received
+):
+
+    position, error = match_position(
+        engine,
+        result,
+        received
+    )
+
+    if error:
+
+        engine["send"](
+            chat,
+            "UNVERIFIED | " + error
+        )
+
+        log(
+            "POSITION REJECTED",
+            reason=error
+        )
+
+        return False
+
+    with guardian["LOCK"]:
+
+        guardian["POSITIONS"][chat] = position
+
+        guardian["save_positions"]()
+
+    log(
+        "POSITION REGISTERED",
+        legs=len(position["legs"]),
+        expiry=position["expiry"],
+        trading=False
+    )
 
     engine["send"](
         chat,
-        "\n".join(lines)
+        "GUARDIAN ACTIVE | "
+        f"{len(position['legs'])} legs matched.\n"
+        "Monitoring reference-price risk.\n"
+        "Ownership and cash-out unverified."
     )
 
+    return True
+
 
 # ==========================================================
-# TELEGRAM SCREENSHOT INTEGRATION
+# SCREENSHOT HANDLER
 # ==========================================================
 
-def install_reader(engine):
+def install_auto_reader(
+    engine,
+    guardian,
+    reader
+):
 
     original = engine["handle"]
 
@@ -535,17 +339,45 @@ def install_reader(engine):
             return
 
         photos = message.get("photo", [])
+
         document = message.get("document", {})
 
-        file_id = (
-            photos[-1]["file_id"]
-            if photos
-            else document.get("file_id")
-        )
+        file_id = None
+
+        if photos:
+
+            file_id = photos[-1]["file_id"]
+
+        elif document.get(
+            "mime_type", ""
+        ).startswith("image/"):
+
+            file_id = document.get("file_id")
 
         if not file_id:
-
             return original(message)
+
+        received = message.get("date")
+
+        if not isinstance(received, (int, float)):
+
+            engine["send"](
+                chat,
+                "UNVERIFIED | Missing message timestamp"
+            )
+
+            return
+
+        age = time.time() - received
+
+        if not -5 <= age <= 30:
+
+            engine["send"](
+                chat,
+                "UNVERIFIED | Screenshot message stale"
+            )
+
+            return
 
         try:
 
@@ -558,53 +390,34 @@ def install_reader(engine):
                     path
                 )
 
-                result = read_image(path)
+                result = reader["read_image"](path)
 
-            if result is None:
-
-                engine["send"](
-                    chat,
-                    "UNVERIFIED | Screenshot "
-                    "layout not recognized."
-                )
-
-                return
-
-            report(
+            register_position(
                 engine,
+                guardian,
                 chat,
-                result
-            )
-
-            log(
-                "SCREENSHOT PROCESSED",
-                recognized=len(result["legs"]),
-                expected=result["total"],
-                countdown=result["countdown"],
-                passes=result["passes"],
-                trading=False
+                result,
+                received
             )
 
         except Exception as exc:
 
             log(
-                "SCREENSHOT ERROR",
+                "POSITION ERROR",
                 error=type(exc).__name__
             )
 
             engine["send"](
                 chat,
-                "UNVERIFIED | Screenshot "
-                "processing failed."
+                "UNVERIFIED | Position verification failed"
             )
 
     engine["handle"] = handle
 
     log(
-        "SCREENSHOT READER INSTALLED",
-        heading_recovery=True,
-        countdown_detection=True,
-        strict_direction_check=True,
+        "AUTO GUARDIAN INSTALLED",
+        screenshot_registration=True,
+        strict_matching=True,
         shadow=True,
         trading=False
     )
@@ -613,117 +426,75 @@ def install_reader(engine):
 
 
 # ==========================================================
-# REGRESSION TEST
+# SAFETY REGRESSION TESTS
 # ==========================================================
 
 def self_test():
 
-    sample = """
-    BNB15 min 6:46
-    8:30 PMET target Now $0.60
-    $447.15 $447.75
+    assert strike_matches(
+        "47186.83",
+        "47186.83"
+    )
 
-    SOL 15 min
-    Target Price: $57.4277 80%
+    assert not strike_matches(
+        "47186.83",
+        "47186.93"
+    )
 
-    XRP 15 min
-    Target Price: $0.7741 93%
+    incomplete = {
+        "total": 11,
+        "legs": {},
+        "countdown": 406,
+        "window": "8:30 PM ET"
+    }
 
-    ZEC 15 min
-    Target Price: $719.1924 64%
+    assert validate_screenshot(
+        incomplete
+    )[0] is None
 
-    BNB 15 min
-    Target Price: $447.15 93%
+    complete = {
+        "total": 2,
+        "countdown": 120,
+        "window": "8:30 PM ET",
+        "legs": {
+            "BTC": {
+                "strike": "47186.83",
+                "side": "yes",
+                "ocr_confirmed": True
+            },
+            "SOL": {
+                "strike": "57.4277",
+                "side": "no",
+                "ocr_confirmed": True
+            }
+        }
+    }
 
-    BTC 15 min
-    Target Price: $47,186.83 96%
+    assert validate_screenshot(
+        complete
+    )[0] is not None
 
-    DOGE 15 min
-    Target Price: $0.0473702 96%
+    complete["legs"]["BTC"]["side"] = "unknown"
 
-    11 MARKET COMBO
-    """
-
-    result = parse_picks(sample)
-
-    assert result is not None
-    assert result["total"] == 11
-    assert result["countdown"] == 406
-    assert result["window"] == "8:30 PM ET"
-    assert len(result["legs"]) == 6
-
-    assert result["legs"]["ZEC"]["percentage"] == 64
-
-    assert result["legs"]["BTC"]["strike"] == "47186.83"
-
-    assert result["legs"]["BTC"]["side"] == "unknown"
-
-    explicit = parse_picks("""
-    Your picks
-    HYPE 15 min
-    No · Target Price: $59.7324 0.6%
-    2 MARKET COMBO
-    """)
-
-    assert explicit["legs"]["HYPE"]["side"] == "no"
+    assert validate_screenshot(
+        complete
+    )[0] is None
 
     log(
-        "SCREENSHOT SELF TEST PASSED",
-        recognized=6,
-        expected=11,
-        missing=5,
-        countdown=406
+        "AUTO GUARDIAN SELF TEST PASSED",
+        strike_matching=True,
+        incomplete_combo_rejection=True,
+        direction_validation=True
     )
 
 
 # ==========================================================
-# REAL IMAGE TEST FIXTURES
-# ==========================================================
-
-def fixture_test():
-
-    directory = Path("/app/test-screenshots")
-
-    if not directory.exists():
-
-        log("REAL IMAGE FIXTURES MISSING")
-        return
-
-    for path in sorted(directory.iterdir())[:12]:
-
-        if path.suffix.lower() not in (
-            ".png", ".jpg", ".jpeg", ".webp"
-        ):
-            continue
-
-        result = read_image(path)
-
-        if result is None:
-
-            log(
-                "FIXTURE UNRECOGNIZED",
-                file=path.name
-            )
-
-            continue
-
-        log(
-            "FIXTURE RESULT",
-            file=path.name,
-            recognized=len(result["legs"]),
-            expected=result["total"],
-            countdown=result["countdown"]
-        )
-
-
-# ==========================================================
-# REPAIRED DIRECT V13 GUARDIAN BOOT
+# LOAD VERIFIED V13.2 BASE
 # ==========================================================
 
 def main():
 
     self_test()
-    fixture_test()
 
     with urllib.request.urlopen(
         BASE_URL,
@@ -732,50 +503,83 @@ def main():
 
         source = response.read().decode("utf-8")
 
-    # Validate the expected base before executing.
-
-    if "def install_guardian(" not in source:
+    if "def install_reader(" not in source:
 
         raise RuntimeError(
-            "Unexpected Guardian base source"
+            "Unexpected V13.2 source"
         )
 
-    base = {
-        "__name__": "doom_v13_base",
+    reader = {
+        "__name__": "doom_v132_base",
         "__file__": "/app/doom.py"
     }
 
     exec(
         compile(
             source,
-            "doom_v13_base.py",
+            "doom_v132_base.py",
             "exec"
         ),
-        base
+        reader
     )
 
-    original_install = base["install_guardian"]
+    original_reader = reader["install_reader"]
 
-    def upgraded_install(engine, legacy):
+    def upgraded_reader(engine):
 
-        engine = original_install(
+        engine = original_reader(engine)
+
+        # Existing V13 handler closes over its
+        # Guardian module globals.
+
+        previous = engine["handle"]
+
+        guardian = None
+
+        for cell in previous.__closure__ or ():
+
+            candidate = cell.cell_contents
+
+            if not callable(candidate):
+                continue
+
+            namespace = getattr(
+                candidate,
+                "__globals__",
+                {}
+            )
+
+            if (
+                "POSITIONS" in namespace
+                and "LOCK" in namespace
+                and "save_positions" in namespace
+            ):
+
+                guardian = namespace
+                break
+
+        if guardian is None:
+
+            raise RuntimeError(
+                "Guardian namespace not found"
+            )
+
+        return install_auto_reader(
             engine,
-            legacy
+            guardian,
+            reader
         )
 
-        return install_reader(engine)
-
-    base["install_guardian"] = upgraded_install
+    reader["install_reader"] = upgraded_reader
 
     log(
-        "REPAIRED STARTUP",
-        direct_v13=True,
-        v131_dependency=False,
+        "STARTUP",
+        pinned_base=BASE_COMMIT,
         shadow=True,
         trading=False
     )
 
-    base["main"]()
+    reader["main"]()
 
 
 if __name__ == "__main__":
