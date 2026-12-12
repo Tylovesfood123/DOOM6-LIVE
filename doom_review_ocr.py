@@ -1,220 +1,126 @@
 
 import re
 import sys
-import json
 import time
+import json
 import tempfile
 import subprocess
 
-from pathlib import Path
-
 import numpy as np
 
-from PIL import Image, ImageOps, ImageDraw
+from pathlib import Path
+from PIL import Image, ImageOps
 from rapidocr_onnxruntime import RapidOCR
-from doom_review import parse_review
 
-VERSION = "DOOM LOCAL VISION V1"
-
+VERSION = "DOOM CONSOLIDATED BETA"
 ENGINE = None
 
+ASSETS = (
+    "BTC|ETH|SOL|XRP|DOGE|BNB|HYPE|"
+    "NEAR|ZEC|ADA|AVAX|LTC|BRENT|"
+    "WTI|NATGAS|GOLD|SILVER|COPPER"
+)
 
-def log(event, *details):
+HEADER = re.compile(
+    rf"\b({ASSETS})\s*15\s*min\b",
+    re.I
+)
 
-    print(
-        VERSION,
-        event,
-        *details,
-        flush=True
-    )
+TARGET = re.compile(
+    r"\bTarget(?:\s+Price)?"
+    r"\s*:?\s*\$?\s*"
+    r"(\d[\d,]*(?:\.\d+)?)",
+    re.I
+)
+
+COUNT = re.compile(
+    r"Combo\s*[·•:.-]?\s*(\d+)\s*picks"
+    r"|(\d+)\s*MARKET\s*COMBO",
+    re.I
+)
+
+PERCENT = re.compile(
+    r"(?<![A-Za-z0-9.])"
+    r"(\d+(?:\.\d+)?)\s*%"
+)
 
 
-def get_engine():
+def log(*args):
+    print(VERSION, *args, flush=True)
 
+
+def engine():
     global ENGINE
 
     if ENGINE is None:
-
         ENGINE = RapidOCR()
-
-        log("NEURAL ENGINE READY")
 
     return ENGINE
 
 
-def normalize_text(text):
+def normalize(text):
 
-    text = text.replace("：", ":")
-    text = text.replace("％", "%")
-    text = text.replace("＄", "$")
-
-    text = re.sub(
-        r"(?i)Target\s*Price\s*:",
-        "Target Price:",
-        text
-    )
-
-    text = re.sub(
-        r"(?i)Combo\s*[·•:.\-]?\s*(\d+)\s*picks",
-        r"Combo · \1 picks",
-        text
-    )
-
-    return text
-
-
-def prepare_image(path):
-
-    with Image.open(path) as image:
-
-        image = ImageOps.exif_transpose(
-            image
-        ).convert("RGB")
-
-        width, height = image.size
-
-        scale = min(
-            1800 / width,
-            3600 / height,
-            3.0
-        )
-
-        if abs(scale - 1) > 0.05:
-
-            image = image.resize(
-                (
-                    max(1, int(width * scale)),
-                    max(1, int(height * scale))
-                ),
-                Image.Resampling.LANCZOS
-            )
-
-        return image
-
-
-def reconstruct_lines(items):
-
-    boxes = []
-
-    for item in items or []:
-
-        if len(item) < 3:
-            continue
-
-        points, text, confidence = item
-
-        if float(confidence) < 0.55:
-            continue
-
-        if not text.strip():
-            continue
-
-        points = np.asarray(
-            points,
-            dtype=float
-        )
-
-        left = float(points[:, 0].min())
-        top = float(points[:, 1].min())
-        bottom = float(points[:, 1].max())
-
-        boxes.append({
-            "x": left,
-            "y": (top + bottom) / 2,
-            "height": max(1, bottom - top),
-            "text": text.strip()
-        })
-
-    if not boxes:
-        return ""
-
-    boxes.sort(
-        key=lambda item: item["y"]
-    )
-
-    rows = []
-
-    for box in boxes:
-
-        match = None
-
-        for row in reversed(rows[-4:]):
-
-            tolerance = max(
-                5,
-                min(
-                    row["height"],
-                    box["height"]
-                ) * 0.55
-            )
-
-            if abs(
-                row["y"] - box["y"]
-            ) <= tolerance:
-
-                match = row
-                break
-
-        if match is None:
-
-            rows.append({
-                "y": box["y"],
-                "height": box["height"],
-                "items": [box]
-            })
-
-        else:
-
-            match["items"].append(box)
-
-    lines = []
-
-    for row in sorted(
-        rows,
-        key=lambda item: item["y"]
-    ):
-
-        ordered = sorted(
-            row["items"],
-            key=lambda item: item["x"]
-        )
-
-        lines.append(
-            " ".join(
-                item["text"]
-                for item in ordered
-            )
-        )
-
-    return normalize_text(
-        "\n".join(lines)
+    return (
+        text.replace("：", ":")
+        .replace("％", "%")
+        .replace("＄", "$")
     )
 
 
-def neural_read(image):
+def neural_text(image):
 
-    engine = get_engine()
-
-    rgb = np.asarray(image)
+    rgb = np.asarray(
+        image.convert("RGB")
+    )
 
     bgr = np.ascontiguousarray(
         rgb[:, :, ::-1]
     )
 
-    result, elapsed = engine(bgr)
+    items, _ = engine()(bgr)
 
-    return reconstruct_lines(result)
+    boxes = []
+
+    for item in items or []:
+
+        points, text, score = item
+
+        if float(score) < 0.55:
+            continue
+
+        points = np.asarray(points)
+
+        boxes.append((
+            float(points[:, 1].mean()),
+            float(points[:, 0].min()),
+            text
+        ))
+
+    boxes.sort(
+        key=lambda item: (
+            item[0],
+            item[1]
+        )
+    )
+
+    return normalize(
+        "\n".join(
+            item[2] for item in boxes
+        )
+    )
 
 
-def tesseract_read(image, mode):
+def backup_text(image):
 
     try:
 
         with tempfile.TemporaryDirectory() as folder:
 
-            path = Path(folder) / "ocr.png"
+            path = Path(folder) / "screen.png"
 
-            image.save(path)
+            ImageOps.autocontrast(
+                ImageOps.grayscale(image)
+            ).save(path)
 
             result = subprocess.run(
                 [
@@ -222,181 +128,180 @@ def tesseract_read(image, mode):
                     str(path),
                     "stdout",
                     "--psm",
-                    str(mode)
+                    "6"
                 ],
                 capture_output=True,
                 text=True,
-                timeout=12,
+                timeout=10,
                 check=True
             )
 
-        return normalize_text(
-            result.stdout
-        )
+            return normalize(result.stdout)
 
-    except Exception as exc:
-
-        log(
-            "BACKUP ERROR",
-            type(exc).__name__
-        )
-
+    except Exception:
         return ""
 
 
-def parse_candidate(text, source):
+def parse(text):
 
-    if not text:
-        return None
+    text = normalize(text)
 
-    result = parse_review(text)
+    count = COUNT.search(text)
 
-    if not result:
-        return None
-
-    total = result.get("total")
-    legs = result.get("legs", {})
-
-    if type(total) is not int:
-        return None
-
-    if not 2 <= total <= 21:
-        return None
-
-    if not legs or len(legs) > total:
-        return None
-
-    result["source"] = source
-    result["owned_position"] = False
-    result["review_only"] = True
-    result["signal"] = "UNVERIFIED"
-    result["received"] = time.time()
-
-    return result
-
-
-def select_reading(readings):
-
-    if not readings:
-        return None
-
-    totals = {
-        result["total"]
-        for result in readings
-    }
-
-    if len(totals) != 1:
-
-        log("CONFLICTING COMBO COUNTS")
-
-        return None
-
-    best = max(
-        readings,
-        key=lambda result: (
-            len(result["legs"]),
-            sum(
-                row.get("percentage") is not None
-                for row in result["legs"].values()
-            )
-        )
+    total = (
+        int(count.group(1) or count.group(2))
+        if count else None
     )
 
+    if total is not None:
+        if not 2 <= total <= 21:
+            total = None
+
+    headers = list(
+        HEADER.finditer(text)
+    )
+
+    legs = {}
     conflicts = set()
 
-    for asset, row in best["legs"].items():
+    for index, header in enumerate(headers):
 
-        for other in readings:
+        asset = header.group(1).upper()
 
-            candidate = other["legs"].get(
-                asset
+        end = (
+            headers[index + 1].start()
+            if index + 1 < len(headers)
+            else len(text)
+        )
+
+        block = text[header.end():end]
+
+        targets = list(
+            TARGET.finditer(block)
+        )
+
+        pending = bool(
+            re.search(
+                r"\bTBD\b",
+                block,
+                re.I
             )
+        )
 
-            if not candidate:
-                continue
+        strike = None
 
-            if candidate["strike"] != row["strike"]:
+        if len(targets) == 1:
 
+            strike = targets[0].group(1)
+            strike = strike.replace(",", "")
+
+        percentages = [
+            float(value)
+            for value in PERCENT.findall(block)
+            if 0 <= float(value) <= 100
+        ]
+
+        percentage = None
+        pair = None
+
+        if len(percentages) == 1:
+            percentage = percentages[0]
+
+        elif len(percentages) == 2:
+
+            if abs(sum(percentages) - 100) <= 2:
+                pair = percentages
+
+        if asset in legs:
+
+            if legs[asset]["strike"] != strike:
                 conflicts.add(asset)
 
-            first = row.get("percentage")
-            second = candidate.get("percentage")
-
-            if (
-                first is not None
-                and second is not None
-                and first != second
-            ):
-
-                row["percentage"] = None
+        legs[asset] = {
+            "asset": asset,
+            "strike": strike,
+            "percentage": percentage,
+            "displayed_pair": pair,
+            "pending": pending,
+            "side": "unknown"
+        }
 
     for asset in conflicts:
+        legs.pop(asset, None)
 
-        best["legs"].pop(asset, None)
-
-    if not best["legs"]:
+    if not legs:
         return None
 
-    return best
+    return {
+        "total": total,
+        "legs": legs,
+        "source": "LOCAL_VISION",
+        "owned_position": False,
+        "review_only": True,
+        "signal": "UNVERIFIED",
+        "received": time.time()
+    }
+
+
+def score(result):
+
+    if not result:
+        return -1
+
+    return sum(
+        1
+        + int(row["strike"] is not None)
+        + int(row["pending"])
+        for row in result["legs"].values()
+    )
 
 
 def read_review(path):
 
     started = time.monotonic()
 
-    try:
+    with Image.open(path) as original:
 
-        image = prepare_image(path)
+        image = ImageOps.exif_transpose(
+            original
+        ).convert("RGB")
 
-    except Exception as exc:
+    image.thumbnail((1400, 2800))
 
-        log(
-            "IMAGE ERROR",
-            type(exc).__name__
-        )
-
-        return None
-
-    readings = []
+    candidates = []
 
     try:
 
-        text = neural_read(image)
-
-        result = parse_candidate(
-            text,
-            "LOCAL_VISION"
+        result = parse(
+            neural_text(image)
         )
 
         if result:
+            candidates.append(result)
 
-            readings.append(result)
+        # Separate two-column market cards.
+        # Do not combine unrelated readings.
 
-            log(
-                "NEURAL RECOGNITION",
-                len(result["legs"]),
-                "/",
-                result["total"]
+        width, height = image.size
+
+        for left, right in (
+            (0, width // 2),
+            (width // 2, width)
+        ):
+
+            if time.monotonic() - started > 20:
+                break
+
+            crop = image.crop(
+                (left, 0, right, height)
             )
 
-            if (
-                len(result["legs"])
-                == result["total"]
-                and all(
-                    row.get("percentage") is not None
-                    for row in result["legs"].values()
-                )
-            ):
+            result = parse(
+                neural_text(crop)
+            )
 
-                log(
-                    "LOCAL VISION SUCCESS",
-                    round(
-                        time.monotonic() - started,
-                        2
-                    )
-                )
-
-                return result
+            if result:
+                candidates.append(result)
 
     except Exception as exc:
 
@@ -405,103 +310,145 @@ def read_review(path):
             type(exc).__name__
         )
 
-    gray = ImageOps.grayscale(image)
+    if not candidates:
 
-    enhanced = ImageOps.autocontrast(
-        gray
-    )
-
-    for candidate_image, mode in (
-        (enhanced, 6),
-        (ImageOps.invert(enhanced), 6),
-        (enhanced, 11)
-    ):
-
-        if time.monotonic() - started > 35:
-            break
-
-        text = tesseract_read(
-            candidate_image,
-            mode
-        )
-
-        result = parse_candidate(
-            text,
-            "OCR_FALLBACK"
+        result = parse(
+            backup_text(image)
         )
 
         if result:
 
-            readings.append(result)
+            result["source"] = "OCR_FALLBACK"
+            candidates.append(result)
 
-    result = select_reading(readings)
+    if not candidates:
 
-    if result:
+        log("NO RECOGNIZED MARKETS")
 
-        log(
-            "LOCAL READER SUCCESS",
-            result["source"],
-            len(result["legs"]),
-            "/",
-            result["total"]
-        )
+        return None
 
-    else:
+    result = max(
+        candidates,
+        key=score
+    )
 
-        log("NO VERIFIED IMAGE DATA")
+    log(
+        "RECOGNIZED",
+        len(result["legs"]),
+        "MARKETS",
+        "SECONDS",
+        round(time.monotonic() - started, 2)
+    )
 
     return result
+
+
+def format_beta(result):
+
+    if not result:
+
+        return (
+            "⚪ UNVERIFIED\n"
+            "No identifiable market."
+        )
+
+    legs = result["legs"]
+
+    pending = [
+        asset
+        for asset, row in legs.items()
+        if row["pending"]
+    ]
+
+    if pending:
+
+        return (
+            "🟡 WAIT\n"
+            "Target price pending: "
+            + ", ".join(pending)
+        )
+
+    lines = [
+        "⚪ UNVERIFIED",
+        "Markets recognized: "
+        + str(len(legs))
+    ]
+
+    for asset, row in legs.items():
+
+        strike = row["strike"]
+
+        if strike:
+
+            lines.append(
+                f"{asset}: ${strike}"
+            )
+
+        else:
+
+            lines.append(
+                f"{asset}: Target unknown"
+            )
+
+    lines.append(
+        "Position and expiry not verified."
+    )
+
+    return "\n".join(lines)
 
 
 def self_test():
 
     sample = """
-Combo · 3 picks
-DOGE 15 min
-Target Price: $0.0474784 20%
-HYPE 15 min
-Target Price: $59.5438 16%
-SOL 15 min
-Target Price: $57.4670 23%
+BTC 15 min
+11:00 PM ET
+TBD
+Now $47,487.10
+50%
+50%
+ETH 15 min
+TBD
+Now $1,457.37
+53%
+47%
 """
 
-    result = parse_candidate(
-        sample,
-        "LOCAL_VISION"
-    )
+    result = parse(sample)
 
-    assert result is not None
+    assert result
+    assert len(result["legs"]) == 2
+    assert result["legs"]["BTC"]["pending"]
+    assert result["legs"]["BTC"]["strike"] is None
+    assert "WAIT" in format_beta(result)
+
+    review = """
+Combo · 3 picks
+DOGE 15 min
+Target Price: $0.0476698
+91%
+HYPE 15 min
+Target Price: $59.2622
+55%
+BNB 15 min
+Target Price: $447.45
+97%
+"""
+
+    result = parse(review)
+
     assert result["total"] == 3
     assert len(result["legs"]) == 3
 
     assert (
-        result["legs"]["HYPE"]["percentage"]
-        == 16
+        result["legs"]["DOGE"]["strike"]
+        == "0.0476698"
     )
 
     assert not result["owned_position"]
 
-    image = Image.new(
-        "RGB",
-        (400, 100),
-        "white"
-    )
+    engine()
 
-    draw = ImageDraw.Draw(image)
-
-    draw.text(
-        (20, 20),
-        "DOOM 123",
-        fill="black"
-    )
-
-    image = image.resize(
-        (1200, 300)
-    )
-
-    neural_read(image)
-
-    log("LOCAL VISION SELF TEST PASSED")
+    log("SELF TEST PASSED")
 
 
 if __name__ == "__main__":
@@ -512,9 +459,10 @@ if __name__ == "__main__":
 
     elif len(sys.argv) > 1:
 
+        result = read_review(sys.argv[1])
+
         print(
-            json.dumps(
-                read_review(sys.argv[1]),
-                indent=2
-            )
+            json.dumps(result, indent=2)
         )
+
+        print(format_beta(result))
