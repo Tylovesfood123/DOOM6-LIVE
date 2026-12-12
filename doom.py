@@ -1,11 +1,11 @@
-
-# DOOM V13.1 - AUTOMATIC POSITION READER
-# Shadow testing only. No automated trades.
+# DOOM V13.2 - SCREENSHOT FIX
+# Shadow mode only
+# No automated trading
 
 import os
 import re
-import json
 import time
+import json
 import tempfile
 import subprocess
 import urllib.request
@@ -13,29 +13,57 @@ import urllib.request
 from pathlib import Path
 from decimal import Decimal
 
-VERSION = "DOOM V13.1"
+VERSION = "DOOM V13.2"
 
 BASE_URL = (
     "https://raw.githubusercontent.com/"
     "Tylovesfood123/DOOM6-LIVE/"
-    "doom-v13-stay-exit/doom.py"
+    "doom-v13.1-position-reader/doom.py"
 )
 
 os.environ["DOOM_SHADOW_MODE"] = "1"
 os.environ["DOOM_V13_LIVE"] = "0"
 os.environ["DOOM_UNIFIED_LIVE"] = "0"
 
-SESSIONS = {}
+ASSETS = {
+    "BTC", "ETH", "SOL", "XRP", "DOGE",
+    "BNB", "HYPE", "NEAR", "ZEC", "ADA",
+    "AVAX", "LTC", "GOLD", "SILVER",
+    "WTI", "BRENT", "NATGAS", "COPPER"
+}
 
 ALIASES = {
-    "WTI OIL": "WTI",
-    "BRENT CRUDE OIL": "BRENT",
-    "NATURAL GAS": "NATGAS",
     "BITCOIN": "BTC",
     "ETHEREUM": "ETH",
     "SOLANA": "SOL",
-    "DOGECOIN": "DOGE"
+    "DOGECOIN": "DOGE",
+    "WTI OIL": "WTI",
+    "BRENT CRUDE OIL": "BRENT",
+    "NATURAL GAS": "NATGAS"
 }
+
+COMBO = re.compile(
+    r"(?i)\b(\d{1,2})\s*MARKET\s*COMBO\b"
+)
+
+HEADING = re.compile(
+    r"(?i)Your\s+picks"
+)
+
+HEADER = re.compile(
+    r"(?im)^\s*([A-Z][A-Z0-9 /]{1,30}?)"
+    r"\s*15\s*min\b"
+)
+
+TARGET = re.compile(
+    r"(?im)^\s*(?:(No|Yes)\s*[·•.:|-]?\s*)?"
+    r"Target\s+Price\s*:\s*\$?\s*"
+    r"(\d[\d,]*(?:\.\d+)?)"
+)
+
+PERCENT = re.compile(
+    r"(\d+(?:\.\d+)?)\s*%"
+)
 
 
 def log(event, **data):
@@ -47,86 +75,177 @@ def log(event, **data):
     )
 
 
+def normalize_asset(value):
+
+    value = " ".join(
+        value.upper().split()
+    )
+
+    return ALIASES.get(
+        value,
+        value.replace(" ", "").replace("/", "")
+    )
+
+
+def extract_countdown(text):
+
+    values = set()
+
+    for match in re.finditer(
+        r"15\s*min\s+(\d{1,2}):([0-5]\d)\b",
+        text,
+        re.I
+    ):
+
+        seconds = (
+            int(match.group(1)) * 60
+            + int(match.group(2))
+        )
+
+        if 0 < seconds <= 900:
+            values.add(seconds)
+
+    return (
+        next(iter(values))
+        if len(values) == 1
+        else None
+    )
+
+
+def extract_window(text):
+
+    values = set()
+
+    for match in re.finditer(
+        r"(?i)\b(\d{1,2}):([0-5]\d)"
+        r"\s*(AM|PM)\s*ET\s*target",
+        text
+    ):
+
+        hour = int(match.group(1))
+        minute = int(match.group(2))
+        period = match.group(3).upper()
+
+        if 1 <= hour <= 12:
+            values.add(
+                f"{hour}:{minute:02d} {period} ET"
+            )
+
+    return (
+        next(iter(values))
+        if len(values) == 1
+        else None
+    )
+
+
 def parse_picks(text):
 
-    heading = re.search(
-        r"Your\s+picks", text, re.I
+    text = text.replace("−", "-")
+    text = text.replace("PMET", "PM ET")
+    text = text.replace("AMET", "AM ET")
+
+    heading = HEADING.search(text)
+
+    totals = {
+        int(m.group(1))
+        for m in COMBO.finditer(text)
+    }
+
+    total = (
+        next(iter(totals))
+        if len(totals) == 1
+        else None
     )
+
+    if total is not None:
+        if not 2 <= total <= 21:
+            total = None
+
+    countdown = extract_countdown(text)
+    window = extract_window(text)
+
+    # Recover combo layout when heading is missing.
 
     if not heading:
-        return None
 
-    text = text[heading.end():]
+        if (
+            total is None
+            or len(TARGET.findall(text)) < 2
+        ):
+            return None
 
-    count = re.search(
-        r"(\d{1,2})\s+market\s+combo",
-        text, re.I
+    body = (
+        text[heading.end():]
+        if heading
+        else text
     )
 
-    total = int(count.group(1)) if count else None
+    combo = COMBO.search(body)
 
-    if count:
-        text = text[:count.start()]
+    if combo:
+        body = body[:combo.start()]
 
-    headers = list(re.finditer(
-        r"(?im)^\s*([A-Z][A-Z0-9 /]{1,30}?)"
-        r"\s+15\s*min\b",
-        text
-    ))
+    headers = list(HEADER.finditer(body))
 
     legs = {}
+    conflicts = set()
 
     for i, header in enumerate(headers):
+
+        asset = normalize_asset(
+            header.group(1)
+        )
+
+        if asset not in ASSETS:
+            continue
 
         end = (
             headers[i + 1].start()
             if i + 1 < len(headers)
-            else len(text)
+            else len(body)
         )
 
-        block = text[header.end():end]
+        block = body[header.end():end]
 
-        target = re.search(
-            r"(?i)(?:(No|Yes)\s*[·•.:|-]?\s*)?"
-            r"Target\s+Price\s*:\s*\$?\s*"
-            r"(\d[\d,]*(?:\.\d+)?)",
-            block
+        targets = list(
+            TARGET.finditer(block)
         )
 
-        if not target:
+        if len(targets) != 1:
             continue
 
-        asset = " ".join(
-            header.group(1).upper().split()
-        )
-
-        asset = ALIASES.get(
-            asset,
-            asset.replace("/", "").replace(" ", "")
-        )
+        target = targets[0]
 
         strike = target.group(2).replace(",", "")
 
+        try:
+            if Decimal(strike) <= 0:
+                continue
+        except Exception:
+            continue
+
+        direction = (
+            target.group(1) or ""
+        ).lower()
+
         side = (
-            "no"
-            if (target.group(1) or "").lower() == "no"
-            else "yes"
+            direction
+            if direction in ("yes", "no")
+            else "unknown"
         )
 
-        percentages = re.findall(
-            r"(\d+(?:\.\d+)?)\s*%",
+        percentages = PERCENT.findall(
             block[target.end():]
         )
 
-        percentage = (
-            float(percentages[0])
-            if len(percentages) == 1
-            else None
-        )
+        percentage = None
 
-        if percentage is not None:
-            if not 0 <= percentage <= 100:
-                percentage = None
+        if len(percentages) == 1:
+
+            value = float(percentages[0])
+
+            if 0 <= value <= 100:
+                percentage = value
 
         row = {
             "asset": asset,
@@ -136,18 +255,28 @@ def parse_picks(text):
         }
 
         if asset in legs:
+
+            old = legs[asset]
+
             if (
-                legs[asset]["side"] != side
-                or Decimal(legs[asset]["strike"])
+                Decimal(old["strike"])
                 != Decimal(strike)
+                or old["side"] != side
             ):
-                return None
+                conflicts.add(asset)
 
         legs[asset] = row
 
+    for asset in conflicts:
+        legs.pop(asset, None)
+
     return {
         "total": total,
-        "legs": legs
+        "countdown": countdown,
+        "window": window,
+        "heading_detected": bool(heading),
+        "legs": legs,
+        "conflicts": sorted(conflicts)
     }
 
 
@@ -158,13 +287,13 @@ def read_image(path):
     for mode in ("6", "11", "3"):
 
         try:
+
             output = subprocess.run(
                 [
                     "tesseract",
                     str(path),
                     "stdout",
-                    "--psm",
-                    mode
+                    "--psm", mode
                 ],
                 capture_output=True,
                 text=True,
@@ -172,125 +301,111 @@ def read_image(path):
                 check=True
             )
 
-            parsed = parse_picks(output.stdout)
+            parsed = parse_picks(
+                output.stdout
+            )
 
-            if parsed:
+            if parsed is not None:
                 results.append(parsed)
 
         except Exception as exc:
-            log("OCR ERROR", error=type(exc).__name__)
+
+            log(
+                "OCR ERROR",
+                error=type(exc).__name__
+            )
 
     if not results:
         return None
 
-    totals = {
-        row["total"]
-        for row in results
-        if row["total"] is not None
-    }
+    def consensus(field):
 
-    total = (
-        next(iter(totals))
-        if len(totals) == 1
-        else None
-    )
+        values = {
+            row[field]
+            for row in results
+            if row.get(field) is not None
+        }
+
+        return (
+            next(iter(values))
+            if len(values) == 1
+            else None
+        )
 
     candidates = {}
+    conflicts = set()
 
     for result in results:
-        for asset, row in result["legs"].items():
-            candidates.setdefault(asset, []).append(row)
 
-    verified = {}
+        conflicts.update(
+            result["conflicts"]
+        )
+
+        for asset, row in result["legs"].items():
+
+            candidates.setdefault(
+                asset, []
+            ).append(row)
+
+    legs = {}
 
     for asset, rows in candidates.items():
 
-        signatures = {
-            (row["side"], Decimal(row["strike"]))
+        strikes = {
+            Decimal(row["strike"])
             for row in rows
         }
 
-        if len(rows) < 2 or len(signatures) != 1:
+        if len(strikes) != 1:
+            continue
+
+        if asset in conflicts:
             continue
 
         row = dict(rows[0])
 
-        values = {
+        directions = {
+            item["side"]
+            for item in rows
+        }
+
+        row["side"] = (
+            next(iter(directions))
+            if len(rows) >= 2
+            and len(directions) == 1
+            else "unknown"
+        )
+
+        percentages = {
             item["percentage"]
             for item in rows
             if item["percentage"] is not None
         }
 
         row["percentage"] = (
-            next(iter(values))
-            if len(values) == 1
+            next(iter(percentages))
+            if len(percentages) == 1
             else None
         )
 
-        verified[asset] = row
+        row["ocr_confirmed"] = len(rows) >= 2
+
+        legs[asset] = row
 
     return {
-        "total": total,
-        "legs": verified
+        "total": consensus("total"),
+        "countdown": consensus("countdown"),
+        "window": consensus("window"),
+        "legs": legs,
+        "passes": len(results),
+        "received": time.time()
     }
 
 
-def collect(chat, result):
+def report(engine, chat, result):
 
-    now = time.time()
-    old = SESSIONS.get(chat)
-
-    incoming = result["legs"]
     total = result["total"]
-
-    reuse = False
-
-    if (
-        old
-        and now - old["created"] <= 45
-        and total is not None
-        and old["total"] == total
-    ):
-
-        overlap = set(old["legs"]) & set(incoming)
-
-        reuse = bool(overlap)
-
-        for asset in overlap:
-
-            a = old["legs"][asset]
-            b = incoming[asset]
-
-            if (
-                a["side"] != b["side"]
-                or Decimal(a["strike"])
-                != Decimal(b["strike"])
-            ):
-                reuse = False
-                break
-
-    if not reuse:
-
-        old = {
-            "created": now,
-            "total": total,
-            "legs": {}
-        }
-
-    old["legs"].update(incoming)
-
-    if total and len(old["legs"]) > total:
-        old["legs"] = dict(incoming)
-
-    SESSIONS[chat] = old
-
-    return old
-
-
-def report(engine, chat, session):
-
-    total = session["total"]
-    legs = session["legs"]
+    legs = result["legs"]
 
     ranked = sorted(
         legs.values(),
@@ -302,257 +417,147 @@ def report(engine, chat, session):
     )
 
     lines = [
-        "DOOM V13.1 | POSITION READER",
+        "DOOM V13.2 | UNVERIFIED",
         "",
-        f"Recognized: {len(legs)}/{total or '?'}",
-        ""
+        f"Recognized: {len(legs)}/{total or '?'}"
     ]
 
-    if (
-        ranked
-        and ranked[0]["percentage"] is not None
-        and ranked[0]["percentage"] <= 20
-    ):
-        lines.append("SCREENSHOT RISK WARNING")
-    else:
-        lines.append("UNVERIFIED")
+    timer = result.get("countdown")
 
-    lines.append("")
-    lines.append("WEAKEST VISIBLE LEGS")
-
-    for row in ranked[:5]:
-
-        side = "UP" if row["side"] == "yes" else "DOWN"
-
-        pct = (
-            f"{row['percentage']:g}%"
-            if row["percentage"] is not None
-            else "Unknown"
-        )
+    if timer is not None:
 
         lines.append(
-            f"{row['asset']} {side} | {pct}"
+            f"Screenshot timer: "
+            f"{timer // 60}:{timer % 60:02d}"
         )
 
+    window = result.get("window")
+
+    if window:
+        lines.append(
+            f"Displayed expiry: {window}"
+        )
+
+    if ranked:
+
+        weakest = ranked[0]
+
+        if weakest["percentage"] is not None:
+
+            lines.append(
+                f"Lowest displayed percentage: "
+                f"{weakest['asset']} "
+                f"{weakest['percentage']:g}%"
+            )
+
     if total and len(legs) < total:
+
         lines.append(
             f"Missing legs: {total - len(legs)}"
         )
 
+    unknown = sum(
+        row["side"] == "unknown"
+        for row in legs.values()
+    )
+
+    if unknown:
+
+        lines.append(
+            f"Unverified directions: {unknown}"
+        )
+
     lines.extend([
         "",
-        "Screenshot freshness: UNVERIFIED",
+        "Live position: UNVERIFIED",
         "Cash-out: UNVERIFIED",
-        "Displayed prices are not verified probabilities.",
         "No automated trades."
     ])
 
-    engine["send"](chat, "\n".join(lines))
-
-
-def match_position(engine, session):
-
-    total = session["total"]
-    selected = session["legs"]
-
-    if (
-        total is None
-        or not 2 <= total <= 21
-        or len(selected) != total
-    ):
-        return None
-
-    matched = []
-    expiries = set()
-
-    for asset, leg in selected.items():
-
-        data = engine["kalshi"](
-            "/markets",
-            {
-                "series_ticker": "KX" + asset + "15M",
-                "status": "open",
-                "limit": 100
-            }
-        )
-
-        if data.get("cursor"):
-            return None
-
-        strike = Decimal(leg["strike"])
-
-        tolerance = (
-            Decimal("0.5")
-            * Decimal(10) ** strike.as_tuple().exponent
-        )
-
-        candidates = []
-
-        for market in data.get("markets", []):
-
-            ticker = market.get("ticker", "")
-
-            if engine["asset_of"](ticker) != asset:
-                continue
-
-            if not engine["active_market"](market):
-                continue
-
-            if market.get("cap_strike") is not None:
-                continue
-
-            try:
-                actual = Decimal(
-                    str(market["floor_strike"])
-                )
-            except Exception:
-                continue
-
-            if abs(actual - strike) > tolerance:
-                continue
-
-            expiry = engine["epoch"](
-                market.get("close_time")
-            )
-
-            if expiry is None:
-                continue
-
-            if not 0 < expiry - time.time() <= 900:
-                continue
-
-            candidates.append((ticker, expiry))
-
-        if len(candidates) != 1:
-            return None
-
-        ticker, expiry = candidates[0]
-
-        expiries.add(expiry)
-
-        matched.append({
-            "ticker": ticker,
-            "side": leg["side"]
-        })
-
-    if len(expiries) != 1:
-        return None
-
-    expiry = next(iter(expiries))
-
-    if expiry - time.time() < 20:
-        return None
-
-    return {
-        "legs": matched,
-        "expiry": expiry
-    }
-
-
-def register(engine, base, chat, session):
-
-    result = match_position(engine, session)
-
-    if not result:
-
-        engine["send"](
-            chat,
-            "UNVERIFIED | Live contract matching failed."
-        )
-
-        return
-
-    with base["LOCK"]:
-
-        if chat in base["POSITIONS"]:
-
-            engine["send"](
-                chat,
-                "Existing Guardian position retained."
-            )
-
-            return
-
-        base["POSITIONS"][chat] = {
-            "ticker": None,
-            "legs": result["legs"],
-            "expiry": result["expiry"],
-            "previous": {},
-            "cursor": 0,
-            "last_alert": 0,
-            "last_signal": "",
-            "registered": time.time()
-        }
-
-        base["save_positions"]()
-
     engine["send"](
         chat,
-        "DOOM V13.1 | GUARDIAN ACTIVE\n"
-        f"Monitoring {len(result['legs'])} selections.\n"
-        "Screenshot freshness and ownership unverified.\n"
-        "Cash-out unavailable."
+        "\n".join(lines)
     )
 
 
 def install(engine, base):
 
-    original = base["process_image"]
+    original = engine["handle"]
 
-    def process(engine, legacy, message):
+    def handle(message):
 
-        chat = str(message["chat"]["id"])
+        chat = str(
+            message.get("chat", {}).get("id", "")
+        )
+
+        if chat != str(engine["OWNER"]):
+            return
 
         photos = message.get("photo", [])
+        document = message.get("document", {})
 
         file_id = (
             photos[-1]["file_id"]
             if photos
-            else message.get("document", {}).get("file_id")
+            else document.get("file_id")
         )
 
         if not file_id:
-            return
+            return original(message)
 
-        with tempfile.TemporaryDirectory() as folder:
+        try:
 
-            path = Path(folder) / "position.jpg"
+            with tempfile.TemporaryDirectory() as folder:
 
-            engine["download_image"](file_id, path)
+                path = Path(folder) / "position.jpg"
 
-            result = read_image(path)
-
-        if result is None:
-            return original(engine, legacy, message)
-
-        session = collect(chat, result)
-
-        report(engine, chat, session)
-
-        if (
-            session["total"]
-            and len(session["legs"]) == session["total"]
-        ):
-
-            try:
-                register(engine, base, chat, session)
-
-            except Exception as exc:
-
-                log(
-                    "REGISTRATION ERROR",
-                    error=type(exc).__name__
+                engine["download_image"](
+                    file_id, path
                 )
+
+                result = read_image(path)
+
+            if result is None:
 
                 engine["send"](
                     chat,
-                    "UNVERIFIED | Market data unavailable."
+                    "UNVERIFIED | Screenshot "
+                    "layout not recognized."
                 )
 
-    base["process_image"] = process
+                return
+
+            report(engine, chat, result)
+
+            log(
+                "SCREENSHOT PROCESSED",
+                recognized=len(result["legs"]),
+                expected=result["total"],
+                countdown=result["countdown"],
+                passes=result["passes"],
+                trading=False
+            )
+
+        except Exception as exc:
+
+            log(
+                "SCREENSHOT ERROR",
+                error=type(exc).__name__
+            )
+
+            engine["send"](
+                chat,
+                "UNVERIFIED | Screenshot "
+                "processing failed."
+            )
+
+    engine["handle"] = handle
 
     log(
-        "POSITION READER INSTALLED",
+        "SCREENSHOT FIX INSTALLED",
+        heading_recovery=True,
+        countdown_detection=True,
+        strict_direction_check=True,
         shadow=True,
         trading=False
     )
@@ -561,36 +566,103 @@ def install(engine, base):
 def self_test():
 
     sample = """
-    Your picks
-    XRP 15 min
-    Target Price: $0.7736 94%
-    BTC 15 min
-    Target Price: $47,158.51 88%
-    HYPE 15 min
-    No · Target Price: $59.7324 0.6%
-    NEAR 15 min
-    No · Target Price: $2.5753 98%
+    BNB15 min 6:46
+    8:30 PMET target Now $0.60
+    $447.15 $447.75
+
     SOL 15 min
-    No · Target Price: $57.5110 95%
+    Target Price: $57.4277 80%
+
+    XRP 15 min
+    Target Price: $0.7741 93%
+
     ZEC 15 min
-    Target Price: $719.3344 65%
-    9 MARKET COMBO
+    Target Price: $719.1924 64%
+
+    BNB 15 min
+    Target Price: $447.15 93%
+
+    BTC 15 min
+    Target Price: $47,186.83 96%
+
+    DOGE 15 min
+    Target Price: $0.0473702 96%
+
+    11 MARKET COMBO
     """
 
     result = parse_picks(sample)
 
-    assert result["total"] == 9
+    assert result is not None
+    assert result["total"] == 11
+    assert result["countdown"] == 406
+    assert result["window"] == "8:30 PM ET"
     assert len(result["legs"]) == 6
-    assert result["legs"]["HYPE"]["side"] == "no"
-    assert result["legs"]["HYPE"]["percentage"] == 0.6
-    assert result["legs"]["BTC"]["side"] == "yes"
 
-    log("POSITION PARSER SELF TEST PASSED")
+    assert result["legs"]["ZEC"]["percentage"] == 64
+
+    assert result["legs"]["BTC"]["strike"] == "47186.83"
+
+    assert result["legs"]["BTC"]["side"] == "unknown"
+
+    explicit = parse_picks("""
+    Your picks
+    HYPE 15 min
+    No · Target Price: $59.7324 0.6%
+    2 MARKET COMBO
+    """)
+
+    assert explicit["legs"]["HYPE"]["side"] == "no"
+
+    log(
+        "SCREENSHOT SELF TEST PASSED",
+        recognized=6,
+        expected=11,
+        missing=5,
+        countdown=406
+    )
+
+
+def fixture_test():
+
+    directory = Path("/app/test-screenshots")
+
+    if not directory.exists():
+
+        log("REAL IMAGE FIXTURES MISSING")
+        return
+
+    for path in sorted(directory.iterdir())[:12]:
+
+        if path.suffix.lower() not in (
+            ".png", ".jpg", ".jpeg", ".webp"
+        ):
+            continue
+
+        result = read_image(path)
+
+        if result is None:
+
+            log(
+                "FIXTURE UNRECOGNIZED",
+                file=path.name
+            )
+
+            continue
+
+        log(
+            "FIXTURE RESULT",
+            file=path.name,
+            recognized=len(result["legs"]),
+            expected=result["total"],
+            countdown=result["countdown"]
+        )
 
 
 def main():
 
     self_test()
+    fixture_test()
 
     with urllib.request.urlopen(
         BASE_URL,
@@ -600,28 +672,26 @@ def main():
         source = response.read().decode("utf-8")
 
     base = {
-        "__name__": "doom_v13_base",
+        "__name__": "doom_v131_base",
         "__file__": "/app/doom.py"
     }
 
     exec(
-        compile(source, "doom_v13_base.py", "exec"),
+        compile(
+            source,
+            "doom_v131_base.py",
+            "exec"
+        ),
         base
     )
 
-    original_install = base["install_guardian"]
+    base["install"] = install
 
-    def upgraded_install(engine, legacy):
-
-        engine = original_install(engine, legacy)
-
-        install(engine, base)
-
-        return engine
-
-    base["install_guardian"] = upgraded_install
-
-    log("STARTUP", shadow=True, trading=False)
+    log(
+        "STARTUP",
+        shadow=True,
+        trading=False
+    )
 
     base["main"]()
 
