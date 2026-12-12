@@ -2,13 +2,15 @@
 import math
 import time
 import statistics
+import json
 
-VERSION = "DOOM HISTORICAL ENGINE V1"
+VERSION = "DOOM V4 ADAPTIVE INTELLIGENCE"
 
 MIN_CANDLES = 30
 MIN_EDGE = 0.08
 MAX_SPREAD = 0.05
 FEE_BUFFER = 0.03
+BASIS_BUFFER = 0.0005
 
 PAIRS = {
     "BTC": "XBTUSD",
@@ -25,11 +27,18 @@ PAIRS = {
 }
 
 
-def normal_cdf(value):
+def log(*args):
+    print(VERSION, *args, flush=True)
 
+
+def normal_cdf(value):
     return 0.5 * (
         1 + math.erf(value / math.sqrt(2))
     )
+
+
+def clamp(value, low, high):
+    return max(low, min(high, value))
 
 
 def historical_candles(engine, asset):
@@ -37,7 +46,7 @@ def historical_candles(engine, asset):
     pair = PAIRS.get(asset)
 
     if not pair:
-        raise ValueError("Unsupported price feed")
+        raise ValueError("Unsupported asset")
 
     data = engine["request_json"](
         "https://api.kraken.com/0/public/OHLC",
@@ -81,19 +90,96 @@ def historical_candles(engine, asset):
     history = sorted(candles.items())[-61:]
 
     if len(history) < MIN_CANDLES:
-        raise ValueError("Insufficient candles")
+        raise ValueError("Insufficient history")
 
     if time.time() - history[-1][0] > 150:
-        raise ValueError("Historical data stale")
+        raise ValueError("Stale history")
 
     for previous, current in zip(
         history, history[1:]
     ):
 
         if current[0] - previous[0] != 60:
-            raise ValueError("Historical data gaps")
+            raise ValueError("Historical gaps")
 
     return history
+
+
+def market_context(history, price):
+
+    closes = [row[1] for row in history]
+
+    returns = [
+        math.log(b / a)
+        for a, b in zip(closes, closes[1:])
+    ]
+
+    long_vol = max(
+        statistics.stdev(returns),
+        0.0001
+    )
+
+    short_vol = max(
+        statistics.stdev(returns[-15:]),
+        0.0001
+    )
+
+    volatility = max(long_vol, short_vol)
+
+    m1 = math.log(closes[-1] / closes[-2])
+    m3 = math.log(closes[-1] / closes[-4])
+    m5 = math.log(closes[-1] / closes[-6])
+    m15 = math.log(closes[-1] / closes[-16])
+
+    live_change = math.log(price / closes[-1])
+
+    momentum = (
+        0.35 * m1
+        + 0.30 * m3 / math.sqrt(3)
+        + 0.20 * m5 / math.sqrt(5)
+        + 0.15 * m15 / math.sqrt(15)
+    )
+
+    strength = momentum / volatility
+
+    acceleration = (
+        m1 - m5 / 5
+    ) / volatility
+
+    volatility_ratio = short_vol / long_vol
+
+    if volatility_ratio > 1.8:
+        regime = "HIGH VOLATILITY"
+
+    elif m1 * m5 < 0 and abs(m1) > volatility:
+        regime = "POSSIBLE REVERSAL"
+
+    elif strength > 0.35:
+        regime = "UPTREND"
+
+    elif strength < -0.35:
+        regime = "DOWNTREND"
+
+    else:
+        regime = "CONSOLIDATION"
+
+    if m1 * m15 < 0 and abs(m15) > volatility:
+        if regime != "HIGH VOLATILITY":
+            regime = "PULLBACK OR REVERSAL"
+
+    return {
+        "momentum_1m": m1,
+        "momentum_3m": m3,
+        "momentum_5m": m5,
+        "momentum_15m": m15,
+        "live_change": live_change,
+        "weighted_momentum": momentum,
+        "trend_strength": strength,
+        "acceleration": acceleration,
+        "volatility": volatility,
+        "volatility_ratio": volatility_ratio,
+        "regime": regime
+    }
 
 
 def probability_model(
@@ -112,98 +198,111 @@ def probability_model(
     if min(price, strike, seconds) <= 0:
         raise ValueError("Invalid model input")
 
-    closes = [
-        item[1]
-        for item in history
-    ]
+    if len(history) < MIN_CANDLES:
+        raise ValueError("Insufficient candles")
 
-    returns = [
-        math.log(current / previous)
-        for previous, current in zip(
-            closes, closes[1:]
-        )
-    ]
-
-    if len(returns) < MIN_CANDLES - 1:
-        raise ValueError("Insufficient returns")
-
-    volatility = max(
-        statistics.stdev(returns),
-        statistics.stdev(returns[-15:]),
-        0.0001
+    context = market_context(
+        history, price
     )
 
-    momentum_1m = math.log(
-        closes[-1] / closes[-2]
-    )
-
-    momentum_3m = math.log(
-        closes[-1] / closes[-4]
-    )
-
-    momentum_5m = math.log(
-        closes[-1] / closes[-6]
-    )
-
-    drift = statistics.mean(
-        returns[-10:]
-    ) * 0.25
+    volatility = context["volatility"]
 
     minutes = seconds / 60
 
-    distance = math.log(
-        price / strike
+    distance = math.log(price / strike)
+
+    drift = clamp(
+        context["weighted_momentum"] * 0.25,
+        -volatility * 0.35,
+        volatility * 0.35
     )
 
-    estimates = []
+    regime = context["regime"]
+
+    if regime in (
+        "POSSIBLE REVERSAL",
+        "PULLBACK OR REVERSAL",
+        "HIGH VOLATILITY"
+    ):
+        drift *= 0.25
+
+    elif regime == "CONSOLIDATION":
+        drift *= 0.10
+
+    scenarios = []
 
     for drift_factor in (-1, 0, 1):
 
-        for volatility_factor in (1, 1.5, 2):
+        for vol_factor in (1, 1.5, 2):
 
-            sigma = (
-                volatility
-                * volatility_factor
-                * math.sqrt(minutes)
-            )
+            for basis in (
+                -BASIS_BUFFER,
+                0,
+                BASIS_BUFFER
+            ):
 
-            z = (
-                distance
-                + drift * drift_factor * minutes
-            ) / sigma
+                sigma = (
+                    volatility
+                    * vol_factor
+                    * math.sqrt(minutes)
+                )
 
-            estimates.append(normal_cdf(z))
+                z = (
+                    distance
+                    + basis
+                    + drift * drift_factor * minutes
+                ) / sigma
 
-    return {
-        "up_probability": normal_cdf(
-            (
-                distance + drift * minutes
-            ) / (
-                volatility * math.sqrt(minutes)
-            )
-        ),
-        "up_conservative": min(estimates),
-        "down_conservative": 1 - max(estimates),
-        "momentum_1m": momentum_1m,
-        "momentum_3m": momentum_3m,
-        "momentum_5m": momentum_5m,
-        "volatility": volatility,
+                scenarios.append(
+                    normal_cdf(z)
+                )
+
+    central = normal_cdf(
+        (
+            distance + drift * minutes
+        ) / (
+            volatility * math.sqrt(minutes)
+        )
+    )
+
+    context.update({
+        "up_probability": central,
+        "up_conservative": min(scenarios),
+        "down_conservative": 1 - max(scenarios),
         "distance_pct": (
             price / strike - 1
         ) * 100,
-        "calibrated": False
-    }
+        "seconds_remaining": seconds,
+        "calibrated": False,
+        "scenario_count": len(scenarios)
+    })
+
+    return context
 
 
 def evaluate_entry(model, books):
 
     candidates = []
+    diagnostics = []
 
     for side in ("yes", "no"):
+
+        direction = (
+            "UP" if side == "yes"
+            else "DOWN"
+        )
+
+        sign = 1 if side == "yes" else -1
 
         book = books.get(side)
 
         if not book:
+
+            diagnostics.append({
+                "direction": direction,
+                "reason": "No executable book"
+            })
+
             continue
 
         ask = float(book["ask"])
@@ -213,21 +312,16 @@ def evaluate_entry(model, books):
         if not all(
             math.isfinite(x)
             for x in (ask, bid, size)
-        ):
-            continue
+        ) or not 0 < bid <= ask < 1:
 
-        if not 0 < bid <= ask < 1:
-            continue
+            diagnostics.append({
+                "direction": direction,
+                "reason": "Invalid quote"
+            })
 
-        if size < 1:
             continue
 
         spread = ask - bid
-
-        if spread > MAX_SPREAD:
-            continue
-
-        sign = 1 if side == "yes" else -1
 
         probability = model[
             "up_conservative"
@@ -235,53 +329,229 @@ def evaluate_entry(model, books):
             else "down_conservative"
         ]
 
-        aligned = all(
-            sign * model[key] > 0
-            for key in (
-                "momentum_1m",
-                "momentum_3m",
-                "momentum_5m"
-            )
-        )
-
         break_even = ask + FEE_BUFFER
 
         edge = probability - break_even
 
-        if not aligned:
-            continue
+        strength = (
+            sign * model["trend_strength"]
+        )
 
-        if edge < MIN_EDGE:
-            continue
+        regime = model["regime"]
 
-        candidates.append({
+        required_edge = MIN_EDGE
+
+        if regime == "HIGH VOLATILITY":
+            required_edge += 0.04
+
+        if regime in (
+            "POSSIBLE REVERSAL",
+            "PULLBACK OR REVERSAL"
+        ):
+            required_edge += 0.03
+
+        if strength < -0.5:
+            required_edge += 0.04
+
+        reasons = []
+
+        if size < 1:
+            reasons.append("Insufficient liquidity")
+
+        if spread > MAX_SPREAD:
+            reasons.append("Spread too wide")
+
+        if edge < required_edge:
+            reasons.append("Insufficient scenario edge")
+
+        item = {
             "side": side,
-            "direction": (
-                "UP" if side == "yes"
-                else "DOWN"
-            ),
+            "direction": direction,
             "probability": probability,
             "ask": ask,
+            "bid": bid,
             "spread": spread,
             "liquidity": size,
             "break_even": break_even,
             "estimated_edge": edge,
-            "signal": "PAPER CANDIDATE"
-        })
+            "required_edge": required_edge,
+            "regime": regime,
+            "trend_strength": strength,
+            "reasons": reasons
+        }
+
+        diagnostics.append(item)
+
+        if not reasons:
+
+            candidate = dict(item)
+
+            candidate["signal"] = "PAPER CANDIDATE"
+
+            candidates.append(candidate)
+
+    log(
+        "DECISION DIAGNOSTICS",
+        json.dumps(diagnostics)
+    )
 
     if not candidates:
 
+        summaries = []
+
+        for item in diagnostics:
+
+            direction = item["direction"]
+
+            if "ask" not in item:
+
+                summaries.append(
+                    direction + ": " + item["reason"]
+                )
+
+                continue
+
+            summaries.append(
+                f"{direction}: "
+                f"ask {item['ask']:.1%}, "
+                f"spread {item['spread']:.1%}, "
+                f"size {item['liquidity']:g}, "
+                f"edge {item['estimated_edge']:+.1%}, "
+                f"required {item['required_edge']:.1%}. "
+                + ", ".join(item["reasons"])
+            )
+
         return {
             "signal": "SKIP",
+            "regime": model["regime"],
+            "diagnostics": diagnostics,
             "reason": (
-                "No qualifying experimental edge"
+                "Regime: " + model["regime"]
+                + "\n"
+                + "\n".join(summaries)
             )
         }
 
-    return max(
+    best = max(
         candidates,
         key=lambda item: item["estimated_edge"]
     )
+
+    best["diagnostics"] = diagnostics
+
+    return best
+
+
+def evaluate_position(model, side, book):
+
+    if side not in ("yes", "no") or not book:
+
+        return {
+            "signal": "UNVERIFIED",
+            "reason": "Position or quote unavailable"
+        }
+
+    bid = float(book["bid"])
+
+    if not math.isfinite(bid) or not 0 < bid < 1:
+
+        return {
+            "signal": "UNVERIFIED",
+            "reason": "Invalid exit quote"
+        }
+
+    if side == "yes":
+
+        lower = model["up_conservative"]
+        upper = 1 - model["down_conservative"]
+
+    else:
+
+        lower = model["down_conservative"]
+        upper = 1 - model["up_conservative"]
+
+    exit_value = max(
+        0,
+        bid - FEE_BUFFER
+    )
+
+    if upper + MIN_EDGE < exit_value:
+        signal = "PAPER EXIT"
+
+    elif lower > exit_value + MIN_EDGE:
+        signal = "PAPER STAY"
+
+    else:
+        signal = "UNCERTAIN"
+
+    return {
+        "signal": signal,
+        "scenario_lower": lower,
+        "scenario_upper": upper,
+        "estimated_exit_value": exit_value,
+        "regime": model["regime"],
+        "calibrated": False
+    }
+
+
+def combo_bounds(probabilities):
+
+    if not probabilities:
+        raise ValueError("No selected legs")
+
+    for lower, upper in probabilities:
+
+        if not 0 <= lower <= upper <= 1:
+            raise ValueError("Invalid probability")
+
+    lower = max(
+        0,
+        sum(p[0] for p in probabilities)
+        - len(probabilities) + 1
+    )
+
+    upper = min(
+        p[1] for p in probabilities
+    )
+
+    return {
+        "lower": lower,
+        "upper": upper,
+        "signal": "UNVERIFIED",
+        "reason": (
+            "Dependence and combo quote "
+            "not established"
+        )
+    }
+
+
+def record_prediction(
+    ticker,
+    asset,
+    strike,
+    expiry,
+    model,
+    decision
+):
+
+    record = {
+        "event": "DOOM_PREDICTION",
+        "version": VERSION,
+        "timestamp": time.time(),
+        "ticker": ticker,
+        "asset": asset,
+        "strike": strike,
+        "expiry": expiry,
+        "up_probability": model["up_probability"],
+        "regime": model["regime"],
+        "signal": decision["signal"],
+        "direction": decision.get("direction"),
+        "calibrated": False
+    }
+
+    log(json.dumps(record))
+
+    return record
 
 
 def analyze(
@@ -333,8 +603,7 @@ def analyze(
     )
 
     decision = evaluate_entry(
-        model,
-        books
+        model, books
     )
 
     return {
@@ -353,38 +622,66 @@ def self_test():
 
     now = int(time.time()) // 60 * 60
 
-    history = [
-        (
-            now - (61 - index) * 60,
-            100 + index * 0.05
-        )
-        for index in range(61)
+    rising = [
+        (now - (61 - i) * 60, 100 + i * 0.05)
+        for i in range(61)
     ]
 
-    model = probability_model(
-        history,
-        103,
-        102,
-        300
+    falling = [
+        (now - (61 - i) * 60, 103 - i * 0.05)
+        for i in range(61)
+    ]
+
+    up = probability_model(
+        rising, 103, 102, 300
     )
 
-    assert 0 <= model["up_probability"] <= 1
+    down = probability_model(
+        falling, 100, 101, 300
+    )
 
-    assert model["up_probability"] > 0.5
+    assert up["up_probability"] > 0.5
+    assert down["up_probability"] < 0.5
 
-    assert not model["calibrated"]
+    books = {
+        "yes": {
+            "ask": 0.50,
+            "bid": 0.48,
+            "size": 100
+        },
+        "no": {
+            "ask": 0.52,
+            "bid": 0.50,
+            "size": 100
+        }
+    }
 
     assert evaluate_entry(
-        model, {}
+        up, books
+    ).get("direction") == "UP"
+
+    assert evaluate_entry(
+        down, books
+    ).get("direction") == "DOWN"
+
+    assert evaluate_entry(
+        up, {}
     )["signal"] == "SKIP"
 
-    print(
-        VERSION,
-        "SELF TEST PASSED",
-        flush=True
-    )
+    assert not up["calibrated"]
+
+    bounds = combo_bounds([
+        (0.8, 0.9),
+        (0.7, 0.8)
+    ])
+
+    assert abs(bounds["lower"] - 0.5) < 0.000001
+
+    assert bounds["upper"] == 0.8
+
+    log("SELF TEST PASSED")
+    log("ADAPTIVE INTELLIGENCE TEST PASSED")
 
 
 if __name__ == "__main__":
-
     self_test()
