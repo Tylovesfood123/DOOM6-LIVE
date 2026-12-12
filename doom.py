@@ -1,17 +1,22 @@
+
 import os
 import time
+import socket
 import tempfile
 import urllib.request
+import urllib.error
 
 from pathlib import Path
+from PIL import Image
 
 from doom_review import (
-    merge_review,
     review_report,
     self_test
 )
 
 from doom_review_ocr import read_review
+
+VERSION = "DOOM NETWORK RECOVERY V1"
 
 LIVE = (
     os.getenv("DOOM_BETA_LIVE") == "1"
@@ -41,15 +46,72 @@ UNIFIED = (
 
 GUARDIAN = "doom-v13-stay-exit"
 
+RETRY_DELAYS = (0, 1, 3)
+
+
+def log(event, *details):
+
+    print(
+        VERSION,
+        event,
+        *details,
+        flush=True
+    )
+
+
+def error_type(exc):
+
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP_{exc.code}"
+
+    if isinstance(exc, urllib.error.URLError):
+        return (
+            "NETWORK_"
+            + type(exc.reason).__name__
+        )
+
+    return type(exc).__name__
+
 
 def load_module(ref, name):
 
-    with urllib.request.urlopen(
-        ROOT + ref + "/doom.py",
-        timeout=40
-    ) as response:
+    source = None
 
-        source = response.read().decode("utf-8")
+    for delay in RETRY_DELAYS:
+
+        if delay:
+            time.sleep(delay)
+
+        try:
+
+            with urllib.request.urlopen(
+                ROOT + ref + "/doom.py",
+                timeout=40
+            ) as response:
+
+                source = response.read().decode(
+                    "utf-8"
+                )
+
+            break
+
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            OSError
+        ) as exc:
+
+            log(
+                "MODULE DOWNLOAD ERROR",
+                name,
+                error_type(exc)
+            )
+
+    if source is None:
+
+        raise RuntimeError(
+            "Module download failed: " + name
+        )
 
     namespace = {
         "__name__": name,
@@ -64,6 +126,152 @@ def load_module(ref, name):
     return namespace
 
 
+def download_with_retry(engine, file_id, path):
+
+    for attempt, delay in enumerate(
+        RETRY_DELAYS,
+        start=1
+    ):
+
+        if delay:
+            time.sleep(delay)
+
+        try:
+
+            path.unlink(missing_ok=True)
+
+            log(
+                "IMAGE DOWNLOAD START",
+                attempt
+            )
+
+            engine["download_image"](
+                file_id,
+                path
+            )
+
+            if not path.exists():
+
+                raise OSError(
+                    "Image file missing"
+                )
+
+            if path.stat().st_size == 0:
+
+                raise OSError(
+                    "Empty image file"
+                )
+
+            with Image.open(path) as image:
+
+                image.verify()
+
+            log(
+                "IMAGE DOWNLOAD SUCCESS",
+                attempt,
+                path.stat().st_size
+            )
+
+            return True
+
+        except Exception as exc:
+
+            log(
+                "IMAGE DOWNLOAD ERROR",
+                attempt,
+                error_type(exc)
+            )
+
+            if isinstance(
+                exc,
+                urllib.error.HTTPError
+            ):
+
+                if exc.code in (
+                    400, 401, 403, 404
+                ):
+                    break
+
+    return False
+
+
+def safe_send(engine, chat, message):
+
+    try:
+
+        engine["send"](
+            chat,
+            message
+        )
+
+    except Exception as exc:
+
+        log(
+            "TELEGRAM SEND ERROR",
+            error_type(exc)
+        )
+
+
+def format_result(result):
+
+    legs = result.get("legs", {})
+    total = result.get("total")
+
+    if not legs:
+
+        return (
+            "⚪ UNVERIFIED\n"
+            "No complete picks recognized."
+        )
+
+    percentages = [
+        (asset, row["percentage"])
+        for asset, row in legs.items()
+        if type(row.get("percentage"))
+        in (int, float)
+    ]
+
+    lines = [
+        "⚪ UNVERIFIED",
+        f"Recognized: {len(legs)}/{total}"
+    ]
+
+    if percentages:
+
+        asset, percentage = min(
+            percentages,
+            key=lambda item: item[1]
+        )
+
+        lines.append(
+            f"Lowest displayed: "
+            f"{asset} {percentage:g}%"
+        )
+
+    source = result.get(
+        "source",
+        "UNKNOWN"
+    )
+
+    if source == "GEMINI_VISION":
+
+        lines.append(
+            "Reader: AI Vision"
+        )
+
+    elif source == "OCR_FALLBACK":
+
+        lines.append(
+            "Reader: OCR backup"
+        )
+
+    lines.append(
+        "Position and expiry not verified."
+    )
+
+    return "\n".join(lines)
+
+
 def install_reader(engine):
 
     original = engine["handle"]
@@ -71,7 +279,9 @@ def install_reader(engine):
     def handle(message):
 
         chat = str(
-            message.get("chat", {}).get("id", "")
+            message.get(
+                "chat", {}
+            ).get("id", "")
         )
 
         if chat != str(engine["OWNER"]):
@@ -83,72 +293,141 @@ def install_reader(engine):
         file_id = None
 
         if photos:
-            file_id = photos[-1]["file_id"]
+
+            file_id = photos[-1].get(
+                "file_id"
+            )
 
         elif document.get(
             "mime_type", ""
         ).startswith("image/"):
 
-            file_id = document.get("file_id")
+            file_id = document.get(
+                "file_id"
+            )
 
         if not file_id:
+
             return original(message)
 
-        received = message.get("date", 0)
+        received = message.get("date")
 
-        if not -5 <= time.time() - received <= 30:
+        if not isinstance(
+            received,
+            (int, float)
+        ):
 
-            engine["send"](
+            safe_send(
+                engine,
                 chat,
-                "UNVERIFIED | Stale message"
+                "⚪ UNVERIFIED\n"
+                "Message timestamp missing."
             )
 
             return
+
+        age = time.time() - received
+
+        if not -5 <= age <= 120:
+
+            safe_send(
+                engine,
+                chat,
+                "⚪ UNVERIFIED\n"
+                "Screenshot message too old."
+            )
+
+            return
+
+        log("SCREENSHOT RECEIVED")
 
         try:
 
             with tempfile.TemporaryDirectory() as folder:
 
-                path = Path(folder) / "screen.jpg"
+                path = (
+                    Path(folder)
+                    / "screen.jpg"
+                )
 
-                engine["download_image"](
+                downloaded = download_with_retry(
+                    engine,
                     file_id,
                     path
                 )
 
-                result = read_review(path)
+                if not downloaded:
 
-            if result:
+                    safe_send(
+                        engine,
+                        chat,
+                        "⚪ UNVERIFIED\n"
+                        "Image download failed."
+                    )
 
-                session = merge_review(
+                    return
+
+                log("VISION PROCESSING START")
+
+                try:
+
+                    result = read_review(path)
+
+                except Exception as exc:
+
+                    log(
+                        "VISION PROCESSING ERROR",
+                        error_type(exc)
+                    )
+
+                    safe_send(
+                        engine,
+                        chat,
+                        "⚪ UNVERIFIED\n"
+                        "Vision processing failed."
+                    )
+
+                    return
+
+            if not result:
+
+                log("NO VERIFIED IMAGE DATA")
+
+                safe_send(
+                    engine,
                     chat,
-                    result
-                )
-
-                engine["send"](
-                    chat,
-                    review_report(session)
+                    "⚪ UNVERIFIED\n"
+                    "Screenshot details unreadable "
+                    "or unsupported."
                 )
 
                 return
 
-            engine["send"](
+            log(
+                "SCREENSHOT PROCESSED",
+                result.get("source"),
+                len(result.get("legs", {})),
+                result.get("total")
+            )
+
+            safe_send(
+                engine,
                 chat,
-                "UNVERIFIED | Contract identity, "
-                "direction or ownership not confirmed."
+                format_result(result)
             )
 
         except Exception as exc:
 
-            print(
-                "DOOM SCREENSHOT ERROR",
-                type(exc).__name__,
-                flush=True
+            log(
+                "SCREENSHOT PIPELINE ERROR",
+                error_type(exc)
             )
 
-            engine["send"](
+            safe_send(
+                engine,
                 chat,
-                "UNVERIFIED | Image processing failed"
+                "⚪ UNVERIFIED\n"
+                "Screenshot pipeline failed."
             )
 
     engine["handle"] = handle
@@ -183,12 +462,11 @@ def main():
 
         engine = install_reader(engine)
 
-        print(
-            "DOOM CORE READY",
+        log(
+            "CORE READY",
             "live=", LIVE,
             "guardian=True",
-            "trading=False",
-            flush=True
+            "trading=False"
         )
 
         return engine
