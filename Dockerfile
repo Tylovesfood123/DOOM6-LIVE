@@ -10,12 +10,10 @@ RUN apt-get update && \
 RUN pip install --no-cache-dir Pillow==11.3.0
 
 COPY doom.py /app/doom.py
-
 COPY doom_screenshot.py /app/doom_screenshot.py
-
 COPY doom_review.py /app/doom_review.py
-
 COPY doom_review_ocr.py /app/doom_review_ocr.py
+COPY doom_gemini.py /app/doom_gemini.py
 
 COPY .github/workflows/blank.yml /app/.github/workflows/blank.yml
 
