@@ -1,11 +1,13 @@
-
 import urllib.request
 import tempfile
 import time
 import math
+import threading
 from pathlib import Path
 from datetime import datetime, timezone
+
 from doom_screenshot import read_image, report
+import doom_guardian as guardian
 
 BASE = (
     "https://raw.githubusercontent.com/"
@@ -15,10 +17,13 @@ BASE = (
 PIN = "bc6e614a4a7106b0fdbdb527b87d418aa5d28e4e"
 
 PHOTO_HISTORY = {}
-
 MAX_FORECAST_AGE = 120
-
 MIN_SCORE = 0.70
+
+GUARDIAN_INTERVAL = 30
+GUARDIAN_LAST = None
+GUARDIAN_LOCK = threading.Lock()
+GUARDIAN_STARTED = False
 
 
 def asset_key(value):
@@ -46,6 +51,7 @@ def find_prediction(asset):
     current_time = time.time()
 
     for p in ledger.values():
+
         if not isinstance(p, dict):
             continue
 
@@ -94,7 +100,6 @@ def find_prediction(asset):
 
 def independent_analysis(row):
     asset = row["asset"]
-
     p = find_prediction(asset)
 
     if p is None:
@@ -114,18 +119,6 @@ def independent_analysis(row):
 
     score = max(up, down)
 
-    market_direction = (
-        "UP" if row["up"] > row["down"] else
-        "DOWN" if row["down"] > row["up"] else
-        "NEUTRAL"
-    )
-
-    agreement = (
-        "Same direction"
-        if direction == market_direction
-        else "Different directions"
-    )
-
     age = int(
         time.time() - float(p["timestamp"])
     )
@@ -139,12 +132,11 @@ def independent_analysis(row):
         f"Independent direction: {direction}",
         f"Model UP: {up:.0%}",
         f"Model DOWN: {down:.0%}",
-        f"Model reference: {p.get('price', 'Unknown')}",
+        f"Reference: {p.get('price', 'Unknown')}",
         f"Feed: {p.get('source', 'Unknown')}",
         f"Data age: {age}s",
-        f"Model target: {target}",
-        f"Pattern: {p.get('pattern', 'Unknown')}",
-        f"Market comparison: {agreement}"
+        f"Target: {target}",
+        f"Pattern: {p.get('pattern', 'Unknown')}"
     ]
 
     momentum = []
@@ -168,21 +160,21 @@ def independent_analysis(row):
     if len(momentum) == 3:
         if momentum[0] * momentum[2] < 0:
             lines.append(
-                "Warning: Short-term momentum conflict."
+                "Warning: Momentum conflict."
             )
 
     if score < MIN_SCORE:
         lines.append(
-            "Signal quality: WAIT - weak model score."
+            "Signal quality: WAIT"
         )
     else:
         lines.append(
-            "Signal quality: Elevated directional score."
+            "Signal quality: Elevated score"
         )
 
     lines.extend([
         "Contract decision: WAIT",
-        "Contract settlement odds not verified."
+        "Settlement odds not verified."
     ])
 
     return lines
@@ -190,30 +182,32 @@ def independent_analysis(row):
 
 def combined_report(rows):
     lines = [
-        "DOOM | SCREENSHOT V4",
-        "COMBINED MARKET INTELLIGENCE",
+        "DOOM V11 | SCREENSHOT INTELLIGENCE",
         ""
     ]
 
     for row in rows:
+
         lines.extend([
             row["asset"],
-            f'Market UP: {row["up"]}%',
-            f'Market DOWN: {row["down"]}%',
+            f'Market UP: {row.get("up", "Unknown")}',
+            f'Market DOWN: {row.get("down", "Unknown")}',
             f'Strike: {row.get("strike")}',
-            f'Screenshot price: {row.get("current")}',
-            f'Expiry: {row.get("expiry") or "Unknown"}'
+            f'Price: {row.get("current")}',
+            f'Expiry: {row.get("expiry") or "Unknown"}',
+            ""
         ])
 
-        strike = row.get("strike")
-        current = row.get("current")
+        try:
+            strike = float(row["strike"])
+            current = float(row["current"])
 
-        if strike is not None and current is not None:
             lines.append(
                 f"Strike distance: {current-strike:+.8g}"
             )
 
-        lines.append("")
+        except (KeyError, TypeError, ValueError):
+            pass
 
         lines.extend(
             independent_analysis(row)
@@ -222,16 +216,14 @@ def combined_report(rows):
         lines.append("")
 
     if not rows:
-        lines.extend([
-            "Market recognition unsuccessful.",
-            "Send one complete original screenshot.",
-            ""
-        ])
+        lines.append(
+            "No recognizable markets."
+        )
 
     lines.extend([
         "Screenshot freshness: Unverified.",
         "Model horizon may differ from expiry.",
-        "Experimental, uncalibrated scores.",
+        "Experimental model scores.",
         "Live entry quote: Unverified.",
         "No automated trades."
     ])
@@ -263,7 +255,7 @@ def screenshot_handler(message):
             send("Screenshot too large.")
             return
 
-        send("DOOM | Analyzing screenshot...")
+        send("DOOM V11 | Analyzing screenshot...")
 
         info = telegram("getFile", {
             "file_id": photo["file_id"]
@@ -296,29 +288,205 @@ def screenshot_handler(message):
 
     except Exception:
         send(
-            "DOOM | Screenshot analysis failed. "
-            "Try again with one clear screenshot."
+            "DOOM | Screenshot analysis failed."
         )
 
 
+def guardian_loop():
+    global GUARDIAN_LAST
+
+    while True:
+        try:
+            with GUARDIAN_LOCK:
+
+                result = guardian.inspect_position(
+                    "owner"
+                )
+
+                signature = (
+                    result["state"],
+                    tuple(
+                        (r["ticker"], r["state"])
+                        for r in result["legs"]
+                    )
+                )
+
+                if signature != GUARDIAN_LAST:
+
+                    if result["legs"]:
+                        send(
+                            guardian.format_position(
+                                result
+                            )
+                        )
+
+                    GUARDIAN_LAST = signature
+
+        except Exception as exc:
+            print(
+                "Guardian:",
+                type(exc).__name__,
+                flush=True
+            )
+
+        time.sleep(GUARDIAN_INTERVAL)
+
+
+def start_guardian():
+    global GUARDIAN_STARTED
+
+    if GUARDIAN_STARTED:
+        return
+
+    GUARDIAN_STARTED = True
+
+    threading.Thread(
+        target=guardian_loop,
+        daemon=True
+    ).start()
+
+    print(
+        "DOOM GUARDIAN ACTIVE",
+        flush=True
+    )
+
+
+def guardian_command(text):
+    global GUARDIAN_LAST
+
+    parts = text.strip().split()
+
+    if not parts:
+        return False
+
+    command = parts[0].split("@")[0].lower()
+
+    commands = (
+        "/watch",
+        "/combo",
+        "/positions",
+        "/stopwatch",
+        "/guardian"
+    )
+
+    if command not in commands:
+        return False
+
+    try:
+        if command == "/guardian":
+            start_guardian()
+
+            send(
+                "DOOM V11 | GUARDIAN ONLINE\n\n"
+                "/watch BTC UP TICKER\n"
+                "/combo BTC UP TICKER ETH DOWN TICKER\n"
+                "/positions\n"
+                "/stopwatch\n\n"
+                "Read-only monitoring."
+            )
+
+            return True
+
+        with GUARDIAN_LOCK:
+
+            if command == "/stopwatch":
+                guardian.clear_position("owner")
+                GUARDIAN_LAST = None
+
+                send(
+                    "DOOM | Monitoring stopped."
+                )
+
+                return True
+
+            if command == "/positions":
+
+                result = guardian.inspect_position(
+                    "owner"
+                )
+
+                send(
+                    guardian.format_position(result)
+                )
+
+                return True
+
+            args = parts[1:]
+
+            if not args or len(args) % 3 != 0:
+                send(
+                    "Usage:\n"
+                    "/watch BTC UP TICKER\n\n"
+                    "/combo BTC UP TICKER "
+                    "ETH DOWN TICKER"
+                )
+
+                return True
+
+            if command == "/watch" and len(args) != 3:
+                send(
+                    "Use /combo for multiple positions."
+                )
+
+                return True
+
+            legs = []
+
+            for i in range(0, len(args), 3):
+
+                legs.append({
+                    "asset": args[i].upper(),
+                    "side": args[i + 1].lower(),
+                    "ticker": args[i + 2].upper()
+                })
+
+            guardian.save_position(
+                "owner",
+                legs
+            )
+
+            GUARDIAN_LAST = None
+
+            send(
+                "DOOM GUARDIAN | ACTIVE\n"
+                f"Monitoring {len(legs)} position(s).\n"
+                "Status-change alerts enabled."
+            )
+
+        start_guardian()
+
+    except Exception as exc:
+        send(
+            "DOOM GUARDIAN | Request failed\n"
+            + type(exc).__name__
+        )
+
+    return True
+
+
 def install_photo_hook(code, filename, mode):
+
     old = 'handle(message.get("text", ""))'
 
     new = (
         'if message.get("photo"):\n'
         '                        screenshot_handler(message)\n'
         '                    else:\n'
-        '                        handle(message.get("text", ""))'
+        '                        if not guardian_command(message.get("text", "")):\n'
+        '                            handle(message.get("text", ""))'
     )
 
     if isinstance(code, str) and old in code:
+
         if code.count(old) != 1:
-            raise RuntimeError("Photo hook mismatch")
+            raise RuntimeError(
+                "Telegram hook mismatch"
+            )
 
         code = code.replace(old, new, 1)
 
         print(
-            "DOOM V4 photo hook installed",
+            "DOOM V11 Telegram hook installed",
             flush=True
         )
 
@@ -336,6 +504,11 @@ with urllib.request.urlopen(
     source = response.read().decode("utf-8")
 
 compile = install_photo_hook
+
+print(
+    "DOOM V11 | Loading prediction engine",
+    flush=True
+)
 
 exec(
     original_compile(source, __file__, "exec"),
