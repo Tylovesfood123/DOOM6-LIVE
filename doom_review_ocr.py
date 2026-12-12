@@ -12,7 +12,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from rapidocr_onnxruntime import RapidOCR
 
-VERSION = "DOOM PRICE READER V3"
+VERSION = "DOOM PRICE READER V4"
 ENGINE = None
 
 ASSETS = (
@@ -29,8 +29,9 @@ HEADER = re.compile(
 PRICE = r"\d[\d,]*(?:\.\d+)?"
 
 TARGET = re.compile(
-    rf"\bTarget(?:\s+Price)?\s*:?\s*\$?\s*({PRICE})",
-    re.I
+    rf"^[ \t]*Target(?:[ \t]+Price)?"
+    rf"[ \t]*:[ \t]*\$?[ \t]*({PRICE})",
+    re.I | re.M
 )
 
 EXPIRY = re.compile(
@@ -52,13 +53,16 @@ PERCENT = re.compile(
 
 
 def log(*args):
+
     print(VERSION, *args, flush=True)
 
 
 def engine():
+
     global ENGINE
 
     if ENGINE is None:
+
         ENGINE = RapidOCR()
 
     return ENGINE
@@ -194,12 +198,14 @@ def backup_text(image):
             return normalize(result.stdout)
 
     except Exception:
+
         return ""
 
 
 def clean_price(value):
 
     if not value:
+
         return None
 
     value = value.replace(",", "")
@@ -207,9 +213,11 @@ def clean_price(value):
     try:
 
         if float(value) > 0:
+
             return value
 
     except ValueError:
+
         pass
 
     return None
@@ -217,14 +225,13 @@ def clean_price(value):
 
 def extract_prices(block):
 
-    explicit = TARGET.findall(block)
-
     strike = None
     current = None
     expiry = None
 
-    if len(set(explicit)) == 1:
-        strike = clean_price(explicit[0])
+    pending = bool(
+        re.search(r"\bTBD\b", block, re.I)
+    )
 
     matches = list(
         EXPIRY.finditer(block)
@@ -236,28 +243,37 @@ def extract_prices(block):
 
         expiry = match.group(0).upper()
 
-        remaining = block[match.end():]
+        lines = block[
+            match.end():
+        ].splitlines()
 
-        lines = remaining.splitlines()
+        # Prioritize the price pair directly
+        # beneath the expiration heading.
+        # Never use chart-axis prices.
 
-        for index, line in enumerate(lines[:4]):
+        for line in lines[:4]:
 
             if not line.strip():
                 continue
 
-            # A Now heading can contain a price
-            # movement rather than the actual price.
-            if re.search(r"\bNow\b", line, re.I):
+            if re.search(
+                r"\bNow\b",
+                line,
+                re.I
+            ):
                 continue
 
-            # Require a price at the start of the
-            # row beneath the expiration heading.
-            first = re.match(
-                rf"^\s*\$({PRICE})",
-                line
-            )
+            if re.search(
+                r"\bTARGET\b",
+                line,
+                re.I
+            ):
+                break
 
-            if not first:
+            if not re.match(
+                r"^\s*\$",
+                line
+            ):
                 continue
 
             values = re.findall(
@@ -265,27 +281,37 @@ def extract_prices(block):
                 line
             )
 
-            if len(values) > 2:
+            if len(values) != 2:
+                continue
+
+            first = clean_price(values[0])
+            second = clean_price(values[1])
+
+            if first and second:
+
+                strike = first
+                current = second
                 break
 
-            if strike is None:
-                strike = clean_price(
-                    first.group(1)
-                )
+    # Explicit target labels are allowed
+    # only when they include a colon
+    # and the price is on the same line.
 
-            if len(values) == 2:
+    if strike is None:
 
-                current = clean_price(
-                    values[1]
-                )
+        explicit = {
+            clean_price(value)
+            for value in TARGET.findall(block)
+        }
 
-            break
+        explicit.discard(None)
 
-    pending = bool(
-        re.search(r"\bTBD\b", block, re.I)
-    )
+        if len(explicit) == 1:
+
+            strike = next(iter(explicit))
 
     if pending:
+
         strike = None
 
     return strike, current, expiry, pending
@@ -303,7 +329,9 @@ def parse(text):
     )
 
     if total is not None:
+
         if not 2 <= total <= 21:
+
             total = None
 
     headers = list(
@@ -339,11 +367,15 @@ def parse(text):
         pair = None
 
         if len(percentages) == 1:
+
             percentage = percentages[0]
 
         elif len(percentages) == 2:
 
-            if abs(sum(percentages) - 100) <= 2:
+            if abs(
+                sum(percentages) - 100
+            ) <= 2:
+
                 pair = percentages
 
         if asset in legs:
@@ -354,6 +386,7 @@ def parse(text):
                 old["strike"] != strike
                 or old["expiry"] != expiry
             ):
+
                 conflicts.add(asset)
 
         legs[asset] = {
@@ -368,9 +401,11 @@ def parse(text):
         }
 
     for asset in conflicts:
+
         legs.pop(asset, None)
 
     if not legs:
+
         return None
 
     return {
@@ -387,6 +422,7 @@ def parse(text):
 def score(result):
 
     if not result:
+
         return -1
 
     return sum(
@@ -420,6 +456,7 @@ def read_review(path):
         )
 
         if result:
+
             candidates.append(result)
 
         complete = bool(
@@ -440,6 +477,7 @@ def read_review(path):
             ):
 
                 if time.monotonic() - started > 20:
+
                     break
 
                 crop = image.crop(
@@ -451,6 +489,7 @@ def read_review(path):
                 )
 
                 if candidate:
+
                     candidates.append(candidate)
 
     except Exception as exc:
@@ -476,20 +515,19 @@ def read_review(path):
         if result:
 
             result["source"] = "OCR_FALLBACK"
+
             candidates.append(result)
 
     if not candidates:
 
         log("NO RECOGNIZED MARKETS")
+
         return None
 
     result = max(
         candidates,
         key=score
     )
-
-    # Conflicting readings must not be
-    # presented as confirmed target prices.
 
     for asset, row in result["legs"].items():
 
@@ -501,7 +539,19 @@ def read_review(path):
         }
 
         if len(strikes) > 1:
+
             row["strike"] = None
+
+        log(
+            "MARKET",
+            asset,
+            "TARGET",
+            row["strike"],
+            "CURRENT",
+            row["current"],
+            "EXPIRY",
+            row["expiry"]
+        )
 
     log(
         "RECOGNIZED",
@@ -634,6 +684,53 @@ $0.7783   $0.7779
         == "11:15 PM ET"
     )
 
+    # Regression test based on the latest
+    # BTC screenshot and chart-axis bug.
+
+    detail = parse("""
+BTC 15 min   7:18
+11:30 PM ET target   Now -$35.99
+$47,477.42   $47,441.43
+TARGET
+$47,448
+$47,446
+$47,444
+$47,442
+Up 25%   Down 75%
+""")
+
+    assert (
+        detail["legs"]["BTC"]["strike"]
+        == "47477.42"
+    )
+
+    assert (
+        detail["legs"]["BTC"]["current"]
+        == "47441.43"
+    )
+
+    assert (
+        detail["legs"]["BTC"]["expiry"]
+        == "11:30 PM ET"
+    )
+
+    # Chart-only prices must not be
+    # accepted as the contract target.
+
+    chart_only = parse("""
+BTC 15 min
+11:30 PM ET
+TARGET
+$47,448
+$47,446
+$47,444
+""")
+
+    assert (
+        chart_only["legs"]["BTC"]["strike"]
+        is None
+    )
+
     pending = parse("""
 BTC 15 min
 11:00 PM ET
@@ -644,6 +741,7 @@ Now $47,487.10
 """)
 
     assert pending["legs"]["BTC"]["strike"] is None
+
     assert "WAIT" in format_beta(pending)
 
     review = parse("""
@@ -660,6 +758,7 @@ Target Price: $447.45
 """)
 
     assert review["total"] == 3
+
     assert len(review["legs"]) == 3
 
     assert (
@@ -670,6 +769,8 @@ Target Price: $447.45
     assert not review["owned_position"]
 
     engine()
+
+    log("TARGET REGRESSION TEST PASSED")
 
     log("SELF TEST PASSED")
 
