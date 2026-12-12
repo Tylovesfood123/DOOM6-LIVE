@@ -1,7 +1,6 @@
 # ==========================================================
-# DOOM TELEGRAM BETA
-# Review screenshots + existing automatic Guardian
-# Shadow validation before production activation
+# DOOM PRODUCTION BETA
+# Existing Telegram bot + screenshot reader
 # No automated trading
 # ==========================================================
 
@@ -16,26 +15,35 @@ from pathlib import Path
 from doom_review import (
     merge_review,
     review_report,
-    self_test as review_test
+    self_test
 )
 
 from doom_review_ocr import read_review
 
-VERSION = "DOOM TELEGRAM BETA"
+VERSION = "DOOM PRODUCTION BETA"
 
-BASE_COMMIT = (
-    "79fcedd570a1970bf614edf37482ea9ac55d5ac6"
+BASE_PIN = (
+    "46fa5f95f773326585a9360afe6d51e425fde939"
 )
 
 BASE_URL = (
     "https://raw.githubusercontent.com/"
     "Tylovesfood123/DOOM6-LIVE/"
-    + BASE_COMMIT + "/doom.py"
+    + BASE_PIN + "/doom.py"
 )
 
-os.environ["DOOM_SHADOW_MODE"] = "1"
-os.environ["DOOM_V13_LIVE"] = "0"
-os.environ["DOOM_UNIFIED_LIVE"] = "0"
+LIVE = (
+    os.getenv("DOOM_BETA_LIVE") == "1"
+    and os.getenv("DOOM_SHADOW_MODE") == "0"
+)
+
+os.environ["DOOM_SHADOW_MODE"] = (
+    "0" if LIVE else "1"
+)
+
+os.environ["DOOM_UNIFIED_LIVE"] = (
+    "1" if LIVE else "0"
+)
 
 
 def log(event, **data):
@@ -48,11 +56,7 @@ def log(event, **data):
     )
 
 
-# ==========================================================
-# CONNECT REVIEW READER
-# ==========================================================
-
-def install_beta(engine):
+def install_screenshot_handler(engine):
 
     original = engine["handle"]
 
@@ -71,7 +75,6 @@ def install_beta(engine):
         file_id = None
 
         if photos:
-
             file_id = photos[-1]["file_id"]
 
         elif document.get(
@@ -81,7 +84,6 @@ def install_beta(engine):
             file_id = document.get("file_id")
 
         if not file_id:
-
             return original(message)
 
         received = message.get("date")
@@ -90,7 +92,8 @@ def install_beta(engine):
 
             engine["send"](
                 chat,
-                "UNVERIFIED | Missing timestamp"
+                "DOOM | UNVERIFIED\n"
+                "Missing timestamp."
             )
 
             return
@@ -99,7 +102,8 @@ def install_beta(engine):
 
             engine["send"](
                 chat,
-                "UNVERIFIED | Stale message"
+                "DOOM | UNVERIFIED\n"
+                "Screenshot message is stale."
             )
 
             return
@@ -108,7 +112,7 @@ def install_beta(engine):
 
             with tempfile.TemporaryDirectory() as folder:
 
-                path = Path(folder) / "review.jpg"
+                path = Path(folder) / "screenshot.jpg"
 
                 engine["download_image"](
                     file_id,
@@ -117,17 +121,17 @@ def install_beta(engine):
 
                 result = read_review(path)
 
-            if result is None:
+            if not result:
 
-                # Existing Guardian handles
-                # other screenshot layouts.
+                engine["send"](
+                    chat,
+                    "DOOM | UNVERIFIED\n"
+                    "Position details not confirmed."
+                )
 
-                return original(message)
+                return
 
-            session = merge_review(
-                chat,
-                result
-            )
+            session = merge_review(chat, result)
 
             engine["send"](
                 chat,
@@ -135,96 +139,40 @@ def install_beta(engine):
             )
 
             log(
-                "REVIEW PROCESSED",
+                "SCREENSHOT PROCESSED",
                 recognized=len(session["legs"]),
                 total=session["total"],
-                owned_position=False,
+                live=LIVE,
                 trading=False
             )
 
         except Exception as exc:
 
             log(
-                "REVIEW ERROR",
+                "SCREENSHOT ERROR",
                 error=type(exc).__name__
             )
 
             engine["send"](
                 chat,
-                "UNVERIFIED | Screenshot processing failed"
+                "DOOM | UNVERIFIED\n"
+                "Screenshot processing failed."
             )
 
     engine["handle"] = handle
 
     log(
-        "TELEGRAM BETA HANDLER INSTALLED",
-        review_screenshots=True,
-        overlapping_screenshots=True,
-        guardian=True,
-        shadow=True,
+        "SCREENSHOT HANDLER READY",
+        live=LIVE,
         trading=False
     )
 
     return engine
 
 
-# ==========================================================
-# OPTIONAL REAL IMAGE FIXTURES
-# ==========================================================
-
-def fixture_test():
-
-    directory = Path("/app/test-screenshots")
-
-    if not directory.exists():
-
-        log("IMAGE FIXTURES MISSING")
-        return
-
-    for path in sorted(directory.iterdir())[:12]:
-
-        if path.suffix.lower() not in (
-            ".png", ".jpg", ".jpeg", ".webp"
-        ):
-            continue
-
-        try:
-
-            result = read_review(path)
-
-            if result is None:
-
-                log(
-                    "FIXTURE UNRECOGNIZED",
-                    file=path.name
-                )
-
-                continue
-
-            log(
-                "FIXTURE RESULT",
-                file=path.name,
-                recognized=len(result["legs"]),
-                total=result["total"]
-            )
-
-        except Exception as exc:
-
-            log(
-                "FIXTURE ERROR",
-                file=path.name,
-                error=type(exc).__name__
-            )
-
-
-# ==========================================================
-# START EXISTING GUARDIAN
-# ==========================================================
-
 def main():
 
-    review_test()
-    fixture_test()
+    self_test()
 
     with urllib.request.urlopen(
         BASE_URL,
@@ -233,52 +181,56 @@ def main():
 
         source = response.read().decode("utf-8")
 
-    if "def install_auto_reader(" not in source:
+    required = (
+        "def load_guardian(",
+        "def boot_unified(",
+        "def unified_polling("
+    )
+
+    if not all(
+        marker in source for marker in required
+    ):
 
         raise RuntimeError(
-            "Unexpected Guardian source"
+            "Unified worker compatibility failure"
         )
 
     base = {
-        "__name__": "doom_auto_guardian",
+        "__name__": "doom_unified",
         "__file__": "/app/doom.py"
     }
 
     exec(
         compile(
             source,
-            "doom_auto_guardian.py",
+            "doom_unified.py",
             "exec"
         ),
         base
     )
 
-    original_install = base["install_auto_reader"]
+    original_loader = base["load_guardian"]
 
-    def upgraded_install(
-        engine,
-        guardian,
-        reader
-    ):
+    def upgraded_loader():
 
-        engine = original_install(
-            engine,
-            guardian,
-            reader
-        )
+        engine = original_loader()
 
-        return install_beta(engine)
+        return install_screenshot_handler(engine)
 
-    base["install_auto_reader"] = upgraded_install
+    base["load_guardian"] = upgraded_loader
+
+    base["VERSION_UNIFIED"] = VERSION
+
+    base["__name__"] = "__main__"
 
     log(
-        "BETA STARTUP",
-        pinned_base=BASE_COMMIT,
-        shadow=True,
+        "STARTUP",
+        live=LIVE,
+        shadow=not LIVE,
         trading=False
     )
 
-    base["main"]()
+    base["boot_unified"]()
 
 
 if __name__ == "__main__":
