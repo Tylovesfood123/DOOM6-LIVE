@@ -5,17 +5,21 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1
 ENV OMP_NUM_THREADS=2
 ENV OPENBLAS_NUM_THREADS=2
+ENV HF_HOME=/app/models
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    tesseract-ocr \
-    tesseract-ocr-eng \
-    libglib2.0-0 \
-    libgl1 \
-    libgomp1 && \
+    tesseract-ocr tesseract-ocr-eng \
+    libglib2.0-0 libgl1 libgomp1 && \
     rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir \
+    torch==2.6.0 \
+    torchvision==0.21.0 \
+    --index-url https://download.pytorch.org/whl/cpu
+
+RUN pip install --no-cache-dir \
+    transformers==4.51.3 \
     Pillow==11.3.0 \
     numpy==1.26.4 \
     opencv-python-headless==4.10.0.84 \
