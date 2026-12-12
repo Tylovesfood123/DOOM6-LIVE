@@ -1,5 +1,6 @@
 
 import os
+import re
 import time
 import math
 import tempfile
@@ -8,11 +9,12 @@ import urllib.request
 from pathlib import Path
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from PIL import Image
+from decimal import Decimal, InvalidOperation
+from PIL import Image, ImageOps
 
-from doom_review_ocr import read_review
+import doom_review_ocr as vision
 
-VERSION = "DOOM DECISION ENGINE V1"
+VERSION = "DOOM MULTI MARKET V2"
 
 LIVE = (
     os.getenv("DOOM_BETA_LIVE") == "1"
@@ -47,7 +49,16 @@ ET = ZoneInfo("America/New_York")
 MIN_SECONDS = 45
 MAX_SECONDS = 900
 MAX_PRICE_AGE = 20
-MIN_LIQUIDITY = 1
+MAX_ANALYSIS_SECONDS = 75
+
+GRID_TARGET = re.compile(
+    r"\bTarget(?:[ \t]+Price)?"
+    r"[ \t]*:?[ \t]*\$[ \t]*"
+    r"(\d[\d,]*(?:\.\d+)?)",
+    re.I
+)
+
+ORIGINAL_EXTRACT = vision.extract_prices
 
 
 def log(*args):
@@ -55,11 +66,58 @@ def log(*args):
     print(VERSION, *args, flush=True)
 
 
+def number(value):
+
+    try:
+
+        value = float(value)
+
+        if math.isfinite(value):
+
+            return value
+
+    except (ValueError, TypeError):
+
+        pass
+
+    return None
+
+
+def extract_grid_prices(block):
+
+    strike, current, expiry, pending = (
+        ORIGINAL_EXTRACT(block)
+    )
+
+    if pending:
+
+        return None, current, expiry, pending
+
+    if strike is None:
+
+        targets = {
+            vision.clean_price(value)
+            for value in GRID_TARGET.findall(block)
+        }
+
+        targets.discard(None)
+
+        if len(targets) == 1:
+
+            strike = next(iter(targets))
+
+    return strike, current, expiry, pending
+
+
+vision.extract_prices = extract_grid_prices
+
+
 def load_module(ref, name):
 
     for delay in (0, 1, 3):
 
         if delay:
+
             time.sleep(delay)
 
         try:
@@ -121,6 +179,7 @@ def download(engine, file_id, path):
     for delay in (0, 1, 3):
 
         if delay:
+
             time.sleep(delay)
 
         try:
@@ -133,6 +192,7 @@ def download(engine, file_id, path):
             )
 
             with Image.open(path) as image:
+
                 image.verify()
 
             return True
@@ -147,19 +207,153 @@ def download(engine, file_id, path):
     return False
 
 
-def number(value):
+def read_markets(path):
 
-    try:
+    with Image.open(path) as original:
 
-        result = float(value)
+        image = ImageOps.exif_transpose(
+            original
+        ).convert("RGB")
 
-        if math.isfinite(result):
-            return result
+    image.thumbnail((1600, 3200))
 
-    except (TypeError, ValueError):
-        pass
+    width, height = image.size
 
-    return None
+    candidates = []
+
+    def collect(picture):
+
+        try:
+
+            result = vision.parse(
+                vision.neural_text(picture)
+            )
+
+            if result:
+
+                candidates.append(result)
+
+        except Exception as exc:
+
+            log(
+                "OCR ERROR",
+                type(exc).__name__
+            )
+
+    collect(image)
+
+    full = (
+        candidates[0]
+        if candidates else None
+    )
+
+    grid = (
+        not full
+        or len(full["legs"]) > 1
+        or any(
+            not row["strike"]
+            for row in full["legs"].values()
+        )
+    )
+
+    if grid:
+
+        collect(
+            image.crop(
+                (0, 0, width // 2, height)
+            )
+        )
+
+        collect(
+            image.crop(
+                (width // 2, 0, width, height)
+            )
+        )
+
+    if not candidates:
+
+        fallback = vision.parse(
+            vision.backup_text(image)
+        )
+
+        if fallback:
+
+            candidates.append(fallback)
+
+    if not candidates:
+
+        return None
+
+    legs = {}
+    conflicts = set()
+
+    for candidate in candidates:
+
+        for asset, row in candidate["legs"].items():
+
+            if asset not in legs:
+
+                legs[asset] = dict(row)
+                continue
+
+            old = legs[asset]
+
+            if (
+                old.get("strike")
+                and row.get("strike")
+                and old["strike"] != row["strike"]
+            ):
+
+                conflicts.add(asset)
+
+            if (
+                old.get("expiry")
+                and row.get("expiry")
+                and old["expiry"] != row["expiry"]
+            ):
+
+                conflicts.add(asset)
+
+            for field in (
+                "strike",
+                "current",
+                "expiry"
+            ):
+
+                if not old.get(field):
+
+                    old[field] = row.get(field)
+
+            old["pending"] = (
+                old.get("pending", False)
+                or row.get("pending", False)
+            )
+
+    for asset in conflicts:
+
+        legs[asset]["strike"] = None
+
+    for asset, row in legs.items():
+
+        log(
+            "GRID MARKET",
+            asset,
+            "TARGET",
+            row.get("strike"),
+            "EXPIRY",
+            row.get("expiry")
+        )
+
+    return {
+        "legs": legs,
+        "total": max(
+            (
+                candidate.get("total") or 0
+                for candidate in candidates
+            ),
+            default=0
+        )
+    }
 
 
 def expiry_label(stamp):
@@ -179,21 +373,44 @@ def normalize_expiry(value):
     ).lstrip("0")
 
 
+def same_strike(displayed, exchange):
+
+    try:
+
+        first = Decimal(str(displayed))
+        second = Decimal(str(exchange))
+
+        return (
+            first.is_finite()
+            and second.is_finite()
+            and first > 0
+            and first == second
+        )
+
+    except (
+        InvalidOperation,
+        ValueError,
+        TypeError
+    ):
+
+        return False
+
+
 def find_contract(engine, row):
 
     asset = row["asset"]
 
-    displayed_expiry = normalize_expiry(
-        row.get("expiry")
-    )
-
-    if not displayed_expiry:
-
-        return None, "Expiry unreadable"
-
     if row.get("pending"):
 
         return None, "Target pending"
+
+    if not row.get("strike"):
+
+        return None, "Target unreadable"
+
+    displayed_expiry = normalize_expiry(
+        row.get("expiry")
+    )
 
     data = engine["kalshi"](
         "/markets",
@@ -217,19 +434,22 @@ def find_contract(engine, row):
         ticker = market.get("ticker", "")
 
         if engine["asset_of"](ticker) != asset:
+
             continue
 
         if not engine["active_market"](market):
-            continue
 
-        strike = number(
-            market.get("floor_strike")
-        )
-
-        if strike is None or strike <= 0:
             continue
 
         if market.get("cap_strike") is not None:
+
+            continue
+
+        if not same_strike(
+            row["strike"],
+            market.get("floor_strike")
+        ):
+
             continue
 
         close = engine["epoch"](
@@ -237,61 +457,30 @@ def find_contract(engine, row):
         )
 
         if close is None:
+
             continue
 
         remaining = close - time.time()
 
         if not MIN_SECONDS <= remaining <= MAX_SECONDS:
-            continue
-
-        if normalize_expiry(
-            expiry_label(close)
-        ) != displayed_expiry:
 
             continue
+
+        if displayed_expiry:
+
+            if normalize_expiry(
+                expiry_label(close)
+            ) != displayed_expiry:
+
+                continue
 
         matches.append(market)
 
     if len(matches) != 1:
 
-        return None, "Contract not uniquely identified"
+        return None, "Exact active contract not found"
 
-    market = matches[0]
-
-    screenshot_strike = number(
-        row.get("strike")
-    )
-
-    exchange_strike = number(
-        market.get("floor_strike")
-    )
-
-    if screenshot_strike is None:
-
-        return None, "Screenshot target unreadable"
-
-    tolerance = max(
-        0.00000001,
-        abs(exchange_strike) * 0.000000001
-    )
-
-    if abs(
-        screenshot_strike - exchange_strike
-    ) > tolerance:
-
-        log(
-            "TARGET MISMATCH",
-            asset,
-            screenshot_strike,
-            exchange_strike
-        )
-
-        return None, (
-            "Screenshot target mismatch. "
-            f"Exchange target ${exchange_strike:g}"
-        )
-
-    return market, None
+    return matches[0], None
 
 
 def inspect_book(engine, ticker, side):
@@ -335,9 +524,11 @@ def inspect_book(engine, ticker, side):
     )
 
     if not 0 < bid <= ask < 1:
+
         return None
 
-    if size < MIN_LIQUIDITY:
+    if size < 1:
+
         return None
 
     return {
@@ -381,32 +572,31 @@ def analyze_contract(engine, row):
 
         return skip(
             asset,
-            "Live market refresh failed"
+            "Live quote unavailable"
         )
 
     if not engine["active_market"](refreshed):
 
         return skip(
             asset,
-            "Market no longer active"
+            "Contract closed"
         )
 
-    if number(
+    if not same_strike(
+        row["strike"],
         refreshed.get("floor_strike")
-    ) != number(
-        market.get("floor_strike")
     ):
 
         return skip(
             asset,
-            "Contract strike changed"
+            "Target changed"
         )
 
     if refreshed.get("cap_strike") is not None:
 
         return skip(
             asset,
-            "Unsupported contract structure"
+            "Unsupported contract"
         )
 
     close = engine["epoch"](
@@ -436,7 +626,7 @@ def analyze_contract(engine, row):
             "Independent price unavailable"
         )
 
-    valid = []
+    aligned = []
 
     for item in rows:
 
@@ -445,9 +635,11 @@ def analyze_contract(engine, row):
         )
 
         if stamp is None:
+
             continue
 
         if not 0 <= time.time() - stamp <= MAX_PRICE_AGE:
+
             continue
 
         m1 = number(
@@ -473,6 +665,7 @@ def analyze_contract(engine, row):
         side = item.get("side")
 
         if side not in ("yes", "no"):
+
             continue
 
         sign = 1 if side == "yes" else -1
@@ -485,16 +678,22 @@ def analyze_contract(engine, row):
             == "ALIGNED MOMENTUM"
         ):
 
-            valid.append(item)
+            aligned.append(item)
 
-    if len(valid) != 1:
+    if len(aligned) != 1:
 
         return skip(
             asset,
-            "Trend mixed or insufficient fresh history"
+            "Mixed trend or insufficient history"
         )
 
-    best = valid[0]
+    best = aligned[0]
+
+    direction = (
+        "UP"
+        if best["side"] == "yes"
+        else "DOWN"
+    )
 
     book = inspect_book(
         engine,
@@ -506,7 +705,7 @@ def analyze_contract(engine, row):
 
         return skip(
             asset,
-            "Executable liquidity unavailable"
+            "No executable liquidity"
         )
 
     if (
@@ -516,21 +715,15 @@ def analyze_contract(engine, row):
 
         return skip(
             asset,
-            "Underlying price became stale"
+            "Price became stale"
         )
 
     if close - time.time() < MIN_SECONDS:
 
         return skip(
             asset,
-            "Too close to expiration"
+            "Expiration too close"
         )
-
-    direction = (
-        "UP"
-        if best["side"] == "yes"
-        else "DOWN"
-    )
 
     price = number(best.get("price"))
     strike = number(best.get("strike"))
@@ -539,95 +732,88 @@ def analyze_contract(engine, row):
 
         return skip(
             asset,
-            "Price or strike unavailable"
+            "Price unavailable"
         )
 
-    probability = number(
-        best.get("probability")
+    arrow = (
+        "⬆️" if direction == "UP" else "⬇️"
     )
 
-    edge = number(
-        best.get("edge_after_fees")
-    )
-
-    # The current engine has no validated
-    # probability or fee-adjusted edge model.
-    # Do not manufacture a TAKE signal.
-
-    lines = [
-        f"🟡 {asset} | SKIP",
-        f"Trend: {direction}",
-        f"Target: ${strike:g}",
-        f"Independent price: ${price:g}",
-        f"Distance: ${price - strike:+g}",
-        f"Entry ask: {book['ask']:.0%}",
+    return "\n".join([
+        f"{arrow} {asset} | {direction} LEAN",
+        f"Target: ${strike}",
+        f"Live price: ${price}",
+        f"Distance: ${price - strike:+.8g}",
+        "Trend: 1m + 3m aligned",
+        f"Entry: {book['ask']:.1%}",
         f"Spread: {book['spread']:.1%}",
-        f"Available size: {book['size']:g}",
+        f"Liquidity: {book['size']:g}",
         f"Expiry: {expiry_label(close)}",
-        f"Feed: {best.get('source', 'Unknown')}"
-    ]
-
-    if probability is None or edge is None:
-
-        lines.append(
-            "Reason: After-fee edge unverified."
-        )
-
-    else:
-
-        lines.append(
-            "Reason: Probability model not validated."
-        )
-
-    return "\n".join(lines)
+        "Entry decision: SKIP — edge unverified"
+    ])
 
 
 def analyze_screenshot(engine, result):
 
     if not result:
 
-        return (
-            "🟡 SKIP\n"
-            "Screenshot unreadable."
-        )
+        return "🟡 SKIP\nScreenshot unreadable."
 
     legs = result.get("legs", {})
 
     if not legs:
 
-        return (
-            "🟡 SKIP\n"
-            "No identifiable contracts."
-        )
+        return "🟡 SKIP\nNo markets recognized."
+
+    started = time.monotonic()
+
+    reports = [
+        "DOOM | LIVE MARKET SCAN",
+        f"Markets recognized: {len(legs)}"
+    ]
+
+    for asset, row in legs.items():
+
+        if (
+            time.monotonic() - started
+            > MAX_ANALYSIS_SECONDS
+        ):
+
+            reports.append(
+                skip(asset, "Analysis time limit")
+            )
+
+            continue
+
+        try:
+
+            reports.append(
+                analyze_contract(engine, row)
+            )
+
+        except Exception as exc:
+
+            log(
+                "ANALYSIS ERROR",
+                asset,
+                type(exc).__name__
+            )
+
+            reports.append(
+                skip(asset, "Live data unavailable")
+            )
 
     if len(legs) > 1:
 
-        return (
-            "🟡 SKIP COMBO\n"
-            "Joint probability and combo "
-            "entry quote not verified."
+        reports.append(
+            "COMBO: SKIP\n"
+            "Individual trends assessed. "
+            "Joint probability, selected sides "
+            "and executable combo price "
+            "not verified."
         )
 
-    row = next(iter(legs.values()))
-
-    try:
-
-        return analyze_contract(
-            engine,
-            row
-        )
-
-    except Exception as exc:
-
-        log(
-            "MARKET ANALYSIS ERROR",
-            type(exc).__name__
-        )
-
-        return skip(
-            row["asset"],
-            "Live data verification failed"
-        )
+    return "\n\n".join(reports)
 
 
 def install_reader(engine):
@@ -641,6 +827,7 @@ def install_reader(engine):
         )
 
         if chat != str(engine["OWNER"]):
+
             return
 
         photos = message.get("photo", [])
@@ -701,7 +888,7 @@ def install_reader(engine):
 
                     return
 
-                result = read_review(path)
+                result = read_markets(path)
 
             reply = analyze_screenshot(
                 engine,
@@ -743,30 +930,60 @@ def install_reader(engine):
 
 def self_test():
 
-    assert number("0.7783") == 0.7783
-    assert number("invalid") is None
-    assert number("nan") is None
+    sample = """
+XRP 15 min
+Target $0.7795
+54% 46%
+SOL 15 min
+Target $57.8082
+65% 35%
+HYPE 15 min
+Target $59.3674
+"""
 
-    assert normalize_expiry(
-        "01:30 PM ET"
-    ) == "1:30 PM ET"
+    result = vision.parse(sample)
 
-    assert "SKIP" in analyze_screenshot(
-        {},
-        None
+    assert len(result["legs"]) == 3
+
+    assert (
+        result["legs"]["XRP"]["strike"]
+        == "0.7795"
     )
 
-    assert "SKIP COMBO" in analyze_screenshot(
-        {},
-        {
-            "legs": {
-                "BTC": {},
-                "XRP": {}
-            }
-        }
+    assert (
+        result["legs"]["SOL"]["strike"]
+        == "57.8082"
     )
 
-    log("DECISION SELF TEST PASSED")
+    assert (
+        result["legs"]["HYPE"]["strike"]
+        == "59.3674"
+    )
+
+    detail = vision.parse("""
+BTC 15 min
+11:30 PM ET target Now -$35.99
+$47,477.42 $47,441.43
+TARGET
+$47,448
+""")
+
+    assert (
+        detail["legs"]["BTC"]["strike"]
+        == "47477.42"
+    )
+
+    assert same_strike(
+        "0.7795",
+        0.7795
+    )
+
+    assert not same_strike(
+        "0.7795",
+        0.7796
+    )
+
+    log("GRID REGRESSION TEST PASSED")
 
 
 def main():
@@ -799,7 +1016,8 @@ def main():
         log(
             "CORE READY",
             "LIVE", LIVE,
-            "DECISION_ENGINE", True,
+            "GRID_READER", True,
+            "MULTI_MARKET", True,
             "TRADING", False
         )
 
@@ -813,4 +1031,5 @@ def main():
 
 
 if __name__ == "__main__":
+
     main()
