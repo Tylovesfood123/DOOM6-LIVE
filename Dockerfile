@@ -1,3 +1,4 @@
+
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -31,10 +32,12 @@ COPY doom_screenshot.py /app/doom_screenshot.py
 COPY doom_review.py /app/doom_review.py
 COPY doom_review_ocr.py /app/doom_review_ocr.py
 COPY doom_ai_test.py /app/doom_ai_test.py
+COPY doom_history.py /app/doom_history.py
 
 COPY .github/workflows/blank.yml /app/.github/workflows/blank.yml
 
 RUN python /app/doom_review.py
 RUN python /app/doom_review_ocr.py --self-test
+RUN python /app/doom_history.py
 
-CMD ["sh", "-c", "if [ \"$DOOM_SHADOW_MODE\" = \"1\" ]; then timeout 300 python -u doom_ai_test.py || echo 'DOOM AI TEST FAILED'; fi; exec python -u doom.py"]
+CMD ["sh", "-c", "exec python -u doom.py"]
