@@ -1,898 +1,850 @@
 
 # ==================================================
-# DOOM V11.1 - AUTOMATIC COMBO GUARDIAN
-# PUBLIC DISCOVERY | BATCH MONITORING
+# DOOM V11.2 - ACTIVE MARKET GUARDIAN
 # SHADOW ONLY | READ ONLY | NO TRADING
 # ==================================================
 
 import os
-import re
 import json
 import time
 import math
-import email.utils
+import hashlib
 import urllib.request
 import urllib.parse
-import urllib.error
 
-from pathlib import Path
-from datetime import datetime, timezone
-
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 os.environ["DOOM_SHADOW_MODE"] = "1"
 
-VERSION = "V11.1"
-
-API = (
-    "https://external-api.kalshi.com"
-    "/trade-api/v2"
+BASE = (
+    "https://raw.githubusercontent.com/"
+    "Tylovesfood123/DOOM6-LIVE/"
 )
 
-STATE_DIR = Path("/app/data/v111-guardian")
-STATE_DIR.mkdir(parents=True, exist_ok=True)
+PIN = "8094dae17564dee8a799fb17e903e57977ed3ad3"
 
-STATE_FILE = STATE_DIR / "guardian.json"
+# Load pinned V11.1 without starting its main loop.
 
-INTERVAL = 10
-MIN_REQUEST_INTERVAL = 2
-REQUEST_BUDGET = 4
+with urllib.request.urlopen(
+    BASE + PIN + "/doom.py",
+    timeout=30
+) as response:
+    source = response.read().decode("utf-8")
 
-MAX_LEGS = 50
-TARGET_MIN_LEGS = 17
-TARGET_MAX_LEGS = 21
-
-DISCOVERY_LIMIT = 100
-DISCOVERY_INTERVAL = 30
-
-MAX_QUOTE_AGE = 30
-MAX_HISTORY_AGE = 60
-
-LAST_REQUEST = 0.0
-REQUEST_COUNT = 0
-
-MANUAL_TICKER = os.environ.get(
-    "DOOM_COMBO_TICKER", ""
-).strip()
-
-ASSETS = {
-    "BTC", "ETH", "SOL", "XRP", "DOGE",
-    "BNB", "ZEC", "NEAR", "ADA", "AVAX",
-    "HYPE", "TON", "LTC",
-    "GOLD", "SILVER", "COPPER",
-    "PLATINUM", "PALLADIUM",
-    "BRENT", "WTI", "NATGAS",
-    "COFFEE", "OIL",
-    "AUDUSD", "EURUSD", "GBPUSD",
-    "USDCAD", "USDJPY", "USDMXN",
-    "USDCHF", "USDCNH", "USDCNY",
-    "NZDUSD", "USDHKD", "USDSGD",
-    "USDZAR", "USDTRY", "USDINR",
-    "USDKRW", "USDPLN", "USDTHB"
+engine = {
+    "__name__": "doom_guardian_base",
+    "__file__": __file__
 }
 
+exec(
+    compile(source, "guardian_v111.py", "exec"),
+    engine
+)
 
-def utc():
+engine["VERSION"] = "V11.2"
+engine["INTERVAL"] = 10
+engine["REQUEST_BUDGET"] = 4
 
-    return datetime.now(
-        timezone.utc
-    ).isoformat()
+log = engine["log"]
+number = engine["number"]
+timestamp = engine["timestamp"]
+quote = engine["quote"]
+asset_name = engine["asset_name"]
+STATE = engine["STATE"]
 
+PRICE_HISTORY = {}
+BOOK_HISTORY = {}
+PRICE_CACHE = {}
 
-def log(event, **data):
+PRICE_TTL = 20
+HISTORY_LIMIT = 120
+MIN_MOMENTUM = 0.0002
 
-    print(
-        VERSION + " " + event + ": " +
-        json.dumps(
-            {"time": utc(), **data},
-            default=str
-        ),
-        flush=True
-    )
+TWELVE_KEY = os.getenv(
+    "TWELVE_DATA_API_KEY",
+    os.getenv("TWELVEDATA_API_KEY", "")
+)
 
+CRYPTO_PAIRS = {
+    "BTC": "XBTUSD",
+    "ETH": "ETHUSD",
+    "SOL": "SOLUSD",
+    "XRP": "XRPUSD",
+    "DOGE": "DOGEUSD",
+    "ZEC": "ZECUSD",
+    "NEAR": "NEARUSD",
+    "ADA": "ADAUSD",
+    "AVAX": "AVAXUSD",
+    "LTC": "LTCUSD",
+    "TON": "TONUSD",
+    "HYPE": "HYPEUSD"
+}
 
-def number(value):
+FX_PAIRS = {
+    "AUDUSD": "AUD/USD",
+    "EURUSD": "EUR/USD",
+    "GBPUSD": "GBP/USD",
+    "USDCAD": "USD/CAD",
+    "USDJPY": "USD/JPY",
+    "USDMXN": "USD/MXN",
+    "USDCHF": "USD/CHF",
+    "NZDUSD": "NZD/USD",
+    "USDCNY": "USD/CNY",
+    "USDHKD": "USD/HKD",
+    "USDSGD": "USD/SGD",
+    "USDZAR": "USD/ZAR",
+    "USDTRY": "USD/TRY",
+    "USDINR": "USD/INR",
+    "USDKRW": "USD/KRW",
+    "USDPLN": "USD/PLN",
+    "USDTHB": "USD/THB"
+}
 
-    try:
+COMMODITY_PAIRS = {
+    "GOLD": "XAU/USD",
+    "SILVER": "XAG/USD",
+    "PLATINUM": "XPT/USD",
+    "PALLADIUM": "XPD/USD"
+}
 
-        result = float(value)
+# Provider symbols and settlement sources must be
+# validated before expanding commodity coverage.
 
-        if math.isfinite(result):
-            return result
-
-    except (ValueError, TypeError):
-        pass
-
-    return None
-
-
-def timestamp(value):
-
-    try:
-
-        dt = datetime.fromisoformat(
-            value.replace("Z", "+00:00")
-        )
-
-        if dt.tzinfo is not None:
-            return dt.timestamp()
-
-    except Exception:
-        pass
-
-    return None
-
-
-def valid_ticker(value):
-
-    return (
-        isinstance(value, str)
-        and re.fullmatch(
-            r"[A-Za-z0-9_.-]{1,300}",
-            value
-        ) is not None
-    )
-
-
-def load_state():
-
-    try:
-
-        data = json.loads(
-            STATE_FILE.read_text()
-        )
-
-        if isinstance(data, dict):
-            return data
-
-    except Exception:
-        pass
-
-    return {}
-
-
-STATE = load_state()
-
-
-def save_state():
-
-    temp = STATE_FILE.with_suffix(".tmp")
-
-    temp.write_text(
-        json.dumps(STATE, indent=2)
-    )
-
-    os.replace(temp, STATE_FILE)
-
-
-def cooling():
-
-    return time.time() < float(
-        STATE.get("cooldown_until", 0)
-    )
-
-
-def set_cooldown(headers):
-
-    delay = 120
-
-    retry = headers.get("Retry-After")
-
-    if retry:
-
-        try:
-
-            delay = max(
-                delay, float(retry)
-            )
-
-        except Exception:
-
-            try:
-
-                dt = (
-                    email.utils
-                    .parsedate_to_datetime(retry)
-                )
-
-                delay = max(
-                    delay,
-                    dt.timestamp() - time.time()
-                )
-
-            except Exception:
-                pass
-
-    STATE["cooldown_until"] = (
-        time.time() + delay
-    )
-
-    save_state()
-
-    log(
-        "RATE LIMIT",
-        cooldown_seconds=round(delay)
-    )
-
+PROVIDER_COOLDOWNS = {}
 
 # ==================================================
-# READ ONLY API CLIENT
+# INDEPENDENT PRICE FEEDS
 # ==================================================
 
-def api_get(path, params=None):
+def public_json(url, provider):
 
-    global LAST_REQUEST
-    global REQUEST_COUNT
+    now = time.time()
 
-    if not (
-        path == "/markets"
-        or path.startswith("/markets/")
-    ):
-
-        raise ValueError(
-            "Endpoint not permitted"
-        )
-
-    if cooling():
-        raise RuntimeError("API cooldown active")
-
-    if REQUEST_COUNT >= REQUEST_BUDGET:
-        raise RuntimeError("Request budget reached")
-
-    elapsed = (
-        time.monotonic() - LAST_REQUEST
-    )
-
-    delay = max(
-        0, MIN_REQUEST_INTERVAL - elapsed
-    )
-
-    if delay:
-        time.sleep(delay)
-
-    url = API + path
-
-    if params:
-
-        url += "?" + urllib.parse.urlencode(
-            params
-        )
+    if now < PROVIDER_COOLDOWNS.get(provider, 0):
+        raise RuntimeError("Provider cooldown")
 
     request = urllib.request.Request(
         url,
         method="GET",
         headers={
             "Accept": "application/json",
-            "User-Agent": "DOOM-V11.1-Guardian",
-            "Cache-Control": "no-cache"
+            "User-Agent": "DOOM-V11.2-Guardian"
         }
     )
 
-    REQUEST_COUNT += 1
-    LAST_REQUEST = time.monotonic()
-
     try:
-
         with urllib.request.urlopen(
-            request,
-            timeout=8
+            request, timeout=5
         ) as response:
-
             data = json.load(response)
 
     except urllib.error.HTTPError as exc:
 
         if exc.code == 429:
-            set_cooldown(exc.headers)
 
+            retry = number(
+                exc.headers.get("Retry-After")
+            )
+
+            delay = max(120, retry or 120)
+
+            PROVIDER_COOLDOWNS[provider] = (
+                time.time() + delay
+            )
+
+        # Do not log URLs containing API keys.
         raise RuntimeError(
-            "Kalshi HTTP " + str(exc.code)
-        )
-
-    if not isinstance(data, dict):
-
-        raise ValueError(
-            "Unexpected API response"
-        )
+            provider + " HTTP " + str(exc.code)
+        ) from None
 
     return data
 
 
-def get_market(ticker):
+def save_price(asset, price, source, source_time):
 
-    if not valid_ticker(ticker):
-        raise ValueError("Invalid ticker")
+    price = number(price)
+    source_time = number(source_time)
 
-    path = "/markets/" + urllib.parse.quote(
-        ticker, safe=""
-    )
-
-    market = api_get(path).get("market")
-
-    if not isinstance(market, dict):
-        raise ValueError("Market unavailable")
-
-    if market.get("ticker") != ticker:
-        raise ValueError("Market ticker mismatch")
-
-    return market
-
-
-# ==================================================
-# COMBO LEG VALIDATION
-# ==================================================
-
-def parse_legs(market):
-
-    raw = market.get("mve_selected_legs")
-
-    if not isinstance(raw, list):
-        return []
-
-    if not 2 <= len(raw) <= MAX_LEGS:
-        return []
-
-    legs = []
-    seen = set()
-
-    for item in raw:
-
-        if not isinstance(item, dict):
-            return []
-
-        ticker = item.get("market_ticker")
-
-        side = str(
-            item.get("side", "")
-        ).lower()
-
-        if not valid_ticker(ticker):
-            return []
-
-        if side not in ("yes", "no"):
-            return []
-
-        if ticker in seen:
-            return []
-
-        seen.add(ticker)
-
-        legs.append({
-            "ticker": ticker,
-            "side": side,
-            "event_ticker": item.get(
-                "event_ticker"
-            )
-        })
-
-    return legs
-
-
-def asset_name(ticker):
-
-    prefix = ticker.upper().split("-")[0]
-
-    for asset in sorted(
-        ASSETS, key=len, reverse=True
-    ):
-
-        if prefix == "KX" + asset + "15M":
-            return asset
-
-    return None
-
-
-def active_market(market):
-
-    close = timestamp(
-        market.get("close_time")
-    )
-
-    status = str(
-        market.get("status", "")
-    ).lower()
-
-    return (
-        status in ("active", "open")
-        and close is not None
-        and close > time.time()
-    )
-
-
-def candidate_score(market):
-
-    if not active_market(market):
-        return None
-
-    legs = parse_legs(market)
-
-    if not legs:
-        return None
-
-    recognized = sum(
-        asset_name(leg["ticker"]) is not None
-        for leg in legs
-    )
-
-    if recognized != len(legs):
-        return None
-
-    close = timestamp(
-        market.get("close_time")
-    )
-
-    remaining = close - time.time()
-
-    if not 30 <= remaining <= 900:
-        return None
-
-    target = (
-        TARGET_MIN_LEGS <= len(legs)
-        <= TARGET_MAX_LEGS
-    )
-
-    return (
-        int(target),
-        -abs(21 - len(legs)),
-        remaining
-    )
-
-
-# ==================================================
-# AUTOMATIC PUBLIC COMBO DISCOVERY
-# ==================================================
-
-def discover_combo():
+    if price is None or price <= 0:
+        return
 
     now = time.time()
 
-    if now < STATE.get(
-        "next_discovery", 0
-    ):
+    if source_time is None:
+        return
 
-        return None
+    if not -5 <= now - source_time <= PRICE_TTL:
+        return
 
-    STATE["next_discovery"] = (
-        now + DISCOVERY_INTERVAL
+    history = PRICE_HISTORY.setdefault(
+        asset,
+        deque(maxlen=HISTORY_LIMIT)
     )
 
-    params = {
-        "mve_filter": "only",
-        "status": "open",
-        "limit": DISCOVERY_LIMIT
+    if history and source_time <= history[-1][0]:
+        return
+
+    history.append((source_time, price))
+
+    PRICE_CACHE[asset] = {
+        "price": price,
+        "source": source,
+        "source_time": source_time,
+        "received_at": now
     }
 
-    cursor = STATE.get(
-        "discovery_cursor", ""
+
+def fetch_kraken(asset):
+
+    pair = CRYPTO_PAIRS.get(asset)
+
+    if not pair:
+        return
+
+    url = (
+        "https://api.kraken.com/0/public/Trades?"
+        + urllib.parse.urlencode({
+            "pair": pair,
+            "count": 10
+        })
     )
 
-    if cursor:
-        params["cursor"] = cursor
+    data = public_json(url, "kraken")
 
-    data = api_get(
-        "/markets", params
-    )
+    if data.get("error"):
+        raise RuntimeError("Kraken pair unavailable")
 
-    markets = data.get("markets")
+    result = data.get("result", {})
 
-    if not isinstance(markets, list):
+    for key, trades in result.items():
 
-        raise ValueError(
-            "Discovery response missing markets"
-        )
-
-    STATE["discovery_cursor"] = (
-        data.get("cursor") or ""
-    )
-
-    candidates = []
-
-    for market in markets:
-
-        if not isinstance(market, dict):
+        if key == "last":
             continue
 
-        if not valid_ticker(
-            market.get("ticker")
-        ):
+        if not isinstance(trades, list):
             continue
 
-        score = candidate_score(market)
+        valid = []
 
-        if score is not None:
+        for trade in trades:
 
-            candidates.append(
-                (score, market)
+            if not isinstance(trade, list):
+                continue
+
+            if len(trade) < 3:
+                continue
+
+            price = number(trade[0])
+            trade_time = number(trade[2])
+
+            if price is not None and trade_time is not None:
+                valid.append((trade_time, price))
+
+        if valid:
+
+            trade_time, price = max(valid)
+
+            save_price(
+                asset,
+                price,
+                "Kraken public trades",
+                trade_time
             )
 
-    log(
-        "DISCOVERY",
-        markets_returned=len(markets),
-        eligible_combos=len(candidates),
-        more_pages=bool(
-            STATE["discovery_cursor"]
-        )
+
+def fetch_twelve(asset):
+
+    if not TWELVE_KEY:
+        return
+
+    symbol = FX_PAIRS.get(asset)
+
+    if not symbol:
+        symbol = COMMODITY_PAIRS.get(asset)
+
+    if not symbol:
+        return
+
+    url = (
+        "https://api.twelvedata.com/quote?"
+        + urllib.parse.urlencode({
+            "symbol": symbol,
+            "apikey": TWELVE_KEY
+        })
     )
 
-    save_state()
+    data = public_json(url, "twelvedata")
 
-    if not candidates:
-        return None
+    if data.get("status") == "error":
 
-    candidates.sort(
-        key=lambda item: item[0],
-        reverse=True
-    )
+        if str(data.get("code")) == "429":
 
-    return candidates[0][1]
+            PROVIDER_COOLDOWNS["twelvedata"] = (
+                time.time() + 300
+            )
 
-
-def register_combo(market, source):
-
-    legs = parse_legs(market)
-
-    if not legs:
-        raise ValueError("Invalid combo legs")
-
-    if not active_market(market):
-        raise ValueError("Combo is not active")
-
-    ticker = market.get("ticker")
-
-    if not valid_ticker(ticker):
-        raise ValueError("Invalid combo ticker")
-
-    STATE["combo"] = {
-        "ticker": ticker,
-        "source": source,
-        "registered_at": utc(),
-        "close_time": market.get(
-            "close_time"
-        ),
-        "legs": legs
-    }
-
-    STATE["observations"] = {}
-
-    save_state()
-
-    log(
-        "COMBO REGISTERED",
-        ticker=ticker,
-        source=source,
-        leg_count=len(legs),
-        close_time=market.get("close_time"),
-        legs=legs
-    )
-
-
-# ==================================================
-# BATCH MARKET RETRIEVAL
-# ==================================================
-
-def batch_markets(tickers):
-
-    if not tickers:
-        return {}
-
-    if len(tickers) > MAX_LEGS + 1:
-        raise ValueError("Batch too large")
-
-    if not all(
-        valid_ticker(t) for t in tickers
-    ):
-
-        raise ValueError(
-            "Invalid batch ticker"
+        raise RuntimeError(
+            "Twelve Data quote unavailable"
         )
 
-    requested = set(tickers)
-
-    data = api_get(
-        "/markets",
-        {
-            "tickers": ",".join(tickers),
-            "limit": 100
-        }
+    save_price(
+        asset,
+        data.get("close"),
+        "Twelve Data quote",
+        data.get("timestamp")
     )
 
-    markets = data.get("markets")
 
-    if not isinstance(markets, list):
+def refresh_prices(assets):
 
-        raise ValueError(
-            "Batch response missing markets"
-        )
+    crypto = sorted(
+        asset for asset in assets
+        if asset in CRYPTO_PAIRS
+    )
 
-    found = {}
+    other = sorted(
+        asset for asset in assets
+        if asset in FX_PAIRS
+        or asset in COMMODITY_PAIRS
+    )
 
-    for market in markets:
+    # Conservative rotating request budget.
+    # No unsupported assets receive invented prices.
 
-        if not isinstance(market, dict):
-            continue
+    cursor = int(
+        STATE.get("v112_crypto_cursor", 0)
+    )
 
-        ticker = market.get("ticker")
+    selected = []
 
-        if ticker in requested:
+    if crypto:
 
-            if ticker in found:
+        count = min(3, len(crypto))
 
-                raise ValueError(
-                    "Duplicate batch market"
+        selected = [
+            crypto[(cursor + i) % len(crypto)]
+            for i in range(count)
+        ]
+
+        STATE["v112_crypto_cursor"] = (
+            cursor + count
+        ) % len(crypto)
+
+    if selected:
+
+        with ThreadPoolExecutor(
+            max_workers=2
+        ) as pool:
+
+            futures = {
+                asset: pool.submit(
+                    fetch_kraken, asset
+                )
+                for asset in selected
+            }
+
+            for asset, future in futures.items():
+
+                try:
+                    future.result()
+
+                except Exception:
+
+                    log(
+                        "PRICE UNAVAILABLE",
+                        asset=asset,
+                        provider="kraken"
+                    )
+
+    if other and TWELVE_KEY:
+
+        now = time.time()
+
+        # At most one Twelve Data request
+        # per 30 seconds.
+
+        if now >= STATE.get(
+            "v112_next_twelve", 0
+        ):
+
+            STATE["v112_next_twelve"] = now + 30
+
+            cursor = int(
+                STATE.get("v112_fx_cursor", 0)
+            )
+
+            asset = other[cursor % len(other)]
+
+            STATE["v112_fx_cursor"] = cursor + 1
+
+            try:
+                fetch_twelve(asset)
+
+            except Exception:
+
+                log(
+                    "PRICE UNAVAILABLE",
+                    asset=asset,
+                    provider="twelvedata"
                 )
 
-            found[ticker] = market
 
-    missing = requested - set(found)
+def fresh_price(asset):
 
-    log(
-        "BATCH",
-        requested=len(requested),
-        returned=len(found),
-        missing=sorted(missing),
-        more_pages=bool(data.get("cursor"))
-    )
+    record = PRICE_CACHE.get(asset)
 
-    return found
+    if not record:
+        return None
+
+    age = time.time() - record["source_time"]
+
+    if not -5 <= age <= PRICE_TTL:
+        return None
+
+    return record
 
 
 # ==================================================
-# QUOTE VALIDATION
+# MOMENTUM AND STRIKE DISTANCE
 # ==================================================
 
-def quote(market, side, kind):
+def momentum(asset, seconds):
 
-    value = number(
-        market.get(
-            side + "_" + kind + "_dollars"
-        )
+    history = PRICE_HISTORY.get(asset)
+
+    if not history or len(history) < 2:
+        return None
+
+    latest_time, latest_price = history[-1]
+
+    if time.time() - latest_time > PRICE_TTL:
+        return None
+
+    target = latest_time - seconds
+
+    earlier = min(
+        history,
+        key=lambda item: abs(item[0] - target)
     )
 
-    if value is None:
+    tolerance = max(10, seconds * 0.20)
 
-        legacy = number(
-            market.get(side + "_" + kind)
+    if abs(earlier[0] - target) > tolerance:
+        return None
+
+    if earlier[1] <= 0:
+        return None
+
+    return latest_price / earlier[1] - 1
+
+
+def enrich_leg(record):
+
+    asset = record.get("asset")
+    side = record.get("side")
+
+    record["underlying_status"] = "UNAVAILABLE"
+    record["reversal"] = "NOT ESTIMATED"
+    record["signed_strike_distance_pct"] = None
+
+    price_record = fresh_price(asset)
+
+    if not price_record:
+        return record
+
+    price = price_record["price"]
+
+    record["underlying_status"] = "REFERENCE ONLY"
+    record["underlying_price"] = price
+    record["underlying_source"] = price_record["source"]
+
+    record["underlying_age_seconds"] = round(
+        time.time() - price_record["source_time"],
+        2
+    )
+
+    m1 = momentum(asset, 60)
+    m3 = momentum(asset, 180)
+
+    record["momentum_1m_pct"] = (
+        m1 * 100 if m1 is not None else None
+    )
+
+    record["momentum_3m_pct"] = (
+        m3 * 100 if m3 is not None else None
+    )
+
+    floor = number(record.get("floor_strike"))
+    cap = number(record.get("cap_strike"))
+
+    # Only evaluate recognized single-threshold
+    # 15-minute contracts. Reference prices are
+    # not guaranteed to match settlement prices.
+
+    if (
+        asset is None
+        or floor is None
+        or floor <= 0
+        or cap is not None
+        or side not in ("yes", "no")
+    ):
+        return record
+
+    direction = 1 if side == "yes" else -1
+
+    distance = direction * (
+        (price - floor) / floor
+    )
+
+    record["signed_strike_distance_pct"] = (
+        distance * 100
+    )
+
+    record["reference_strike_state"] = (
+        "FAVORABLE" if distance > 0
+        else "ADVERSE" if distance < 0
+        else "AT STRIKE"
+    )
+
+    previous = STATE.get(
+        "v112_reference_states", {}
+    ).get(record["ticker"])
+
+    source_time = price_record["source_time"]
+
+    if previous:
+
+        previous_time = previous.get(
+            "source_time", 0
         )
 
-        if legacy is not None:
-            value = legacy / 100
+        previous_distance = number(
+            previous.get("distance")
+        )
 
-    if value is None:
-        return None
+        if (
+            previous_distance is not None
+            and 0 < source_time - previous_time <= 60
+            and previous.get("side") == side
+        ):
 
-    if not 0 <= value <= 1:
-        return None
+            if previous_distance > 0 and distance < 0:
 
-    return value
+                record["reversal"] = (
+                    "ADVERSE REFERENCE STRIKE CROSS"
+                )
+
+            elif previous_distance < 0 and distance > 0:
+
+                record["reversal"] = (
+                    "FAVORABLE REFERENCE STRIKE CROSS"
+                )
+
+    if m1 is not None and m3 is not None:
+
+        short = direction * m1
+        longer = direction * m3
+
+        if (
+            short < -MIN_MOMENTUM
+            and longer > MIN_MOMENTUM
+        ):
+
+            record["momentum_signal"] = (
+                "POTENTIAL ADVERSE REVERSAL"
+            )
+
+        elif (
+            short > MIN_MOMENTUM
+            and longer < -MIN_MOMENTUM
+        ):
+
+            record["momentum_signal"] = (
+                "POTENTIAL FAVORABLE REVERSAL"
+            )
+
+        elif short < 0 and longer < 0:
+
+            record["momentum_signal"] = (
+                "ADVERSE MOMENTUM"
+            )
+
+        elif short > 0 and longer > 0:
+
+            record["momentum_signal"] = (
+                "FAVORABLE MOMENTUM"
+            )
+
+        else:
+
+            record["momentum_signal"] = "MIXED"
+
+    STATE.setdefault(
+        "v112_reference_states", {}
+    )[record["ticker"]] = {
+        "distance": distance,
+        "source_time": source_time,
+        "side": side
+    }
+
+    return record
+
+
+# ==================================================
+# SEPARATE COMBO ORDER BOOK
+# ==================================================
+
+def parse_book_levels(levels, dollars):
+
+    output = []
+
+    if not isinstance(levels, list):
+        return output
+
+    for level in levels:
+
+        if not isinstance(level, (list, tuple)):
+            continue
+
+        if len(level) < 2:
+            continue
+
+        price = number(level[0])
+        quantity = number(level[1])
+
+        if price is None or quantity is None:
+            continue
+
+        if not dollars:
+            price /= 100
+
+        if 0 < price <= 1 and quantity > 0:
+            output.append((price, quantity))
+
+    return sorted(output, reverse=True)
+
+
+def combo_orderbook(ticker):
+
+    if not engine["valid_ticker"](ticker):
+        raise ValueError("Invalid combo ticker")
+
+    path = (
+        "/markets/"
+        + urllib.parse.quote(ticker, safe="")
+        + "/orderbook"
+    )
+
+    data = engine["api_get"](path)
+
+    fixed = data.get("orderbook_fp")
+
+    if isinstance(fixed, dict):
+
+        yes = parse_book_levels(
+            fixed.get("yes_dollars"), True
+        )
+
+        no = parse_book_levels(
+            fixed.get("no_dollars"), True
+        )
+
+    else:
+
+        book = data.get("orderbook")
+
+        if not isinstance(book, dict):
+            raise ValueError("Order book unavailable")
+
+        yes = parse_book_levels(
+            book.get("yes"), False
+        )
+
+        no = parse_book_levels(
+            book.get("no"), False
+        )
+
+    best_yes = yes[0] if yes else None
+    best_no = no[0] if no else None
+
+    fingerprint = hashlib.sha256(
+        json.dumps([yes, no]).encode()
+    ).hexdigest()
+
+    previous = BOOK_HISTORY.get(ticker)
+
+    changed = (
+        previous is not None
+        and previous != fingerprint
+    )
+
+    BOOK_HISTORY[ticker] = fingerprint
+
+    return {
+        "received_at": time.time(),
+        "best_yes_bid": (
+            best_yes[0] if best_yes else None
+        ),
+        "best_yes_bid_quantity": (
+            best_yes[1] if best_yes else 0
+        ),
+        "implied_yes_ask": (
+            round(1 - best_no[0], 6)
+            if best_no else None
+        ),
+        "yes_bid_levels": len(yes),
+        "total_yes_bid_quantity": sum(
+            quantity for price, quantity in yes
+        ),
+        "book_changed_since_previous": changed,
+        "exchange_quote_timestamp": None,
+        "freshness": "RETRIEVED NOT TIME VERIFIED",
+        "cashout": "NOT VERIFIED"
+    }
+
+
+# ==================================================
+# QUOTE FRESHNESS
+# ==================================================
+
+original_observe = engine["observe_leg"]
 
 
 def observe_leg(leg, market, observed_at):
 
-    ticker = leg["ticker"]
-    side = leg["side"]
-
-    bid = quote(market, side, "bid")
-    ask = quote(market, side, "ask")
-
-    close = timestamp(
-        market.get("close_time")
+    record = original_observe(
+        leg, market, observed_at
     )
-
-    updated = timestamp(
-        market.get("updated_time")
-    )
-
-    exchange_age = None
-
-    if updated is not None:
-
-        exchange_age = (
-            observed_at - updated
-        )
 
     previous = STATE.get(
         "observations", {}
-    ).get(ticker, {})
+    ).get(leg["ticker"], {})
 
-    previous_bid = number(
-        previous.get("bid")
-    )
+    old_bid = number(previous.get("bid"))
+    old_ask = number(previous.get("ask"))
 
-    previous_time = number(
-        previous.get("observed_at")
-    )
+    bid = number(record.get("bid"))
+    ask = number(record.get("ask"))
 
-    change = None
-
-    if (
-        previous.get("usable")
-        and previous.get("side") == side
-        and previous_time is not None
-        and 0 <= observed_at - previous_time
-        <= MAX_HISTORY_AGE
-        and previous_bid is not None
+    changed = (
+        old_bid is not None
+        and old_ask is not None
         and bid is not None
-    ):
-
-        change = bid - previous_bid
-
-    result = str(
-        market.get("result", "")
-    ).lower()
-
-    status = str(
-        market.get("status", "")
-    ).lower()
-
-    remaining = None
-
-    if close is not None:
-        remaining = close - observed_at
-
-    usable = False
-    risk = "UNVERIFIED"
-    severity = 0
-
-    if result in ("yes", "no"):
-
-        if result == side:
-
-            risk = "SETTLED WIN"
-
-        else:
-
-            risk = "SETTLED LOSS"
-            severity = 100
-
-    elif (
-        status not in ("active", "open")
-        or remaining is None
-        or remaining <= 0
-    ):
-
-        risk = "CLOSED OR UNVERIFIED"
-
-    elif bid is None or ask is None:
-
-        risk = "QUOTE UNAVAILABLE"
-
-    elif bid > ask:
-
-        risk = "INCONSISTENT QUOTE"
-
-    elif exchange_age is None:
-
-        risk = "EXCHANGE TIMESTAMP MISSING"
-
-    elif not -5 <= exchange_age <= MAX_QUOTE_AGE:
-
-        risk = "EXCHANGE UPDATE STALE"
-
-    else:
-
-        usable = True
-
-        if bid == 0:
-
-            risk = "NO POSITIVE BID"
-            severity = 90
-
-        elif bid <= 0.10:
-
-            risk = "VERY LOW SELECTED BID"
-            severity = 85
-
-        elif change is not None and change <= -0.15:
-
-            risk = "SHARP BID DECLINE"
-            severity = 80
-
-        elif bid <= 0.25:
-
-            risk = "LOW SELECTED BID"
-            severity = 70
-
-        elif change is not None and change <= -0.08:
-
-            risk = "BID WEAKENING"
-            severity = 60
-
-        elif ask - bid >= 0.20:
-
-            risk = "WIDE SPREAD"
-            severity = 40
-
-        else:
-
-            risk = "NO QUOTE WARNING"
-            severity = 10
-
-    return {
-        "ticker": ticker,
-        "asset": asset_name(ticker),
-        "title": market.get("title"),
-        "side": side,
-        "bid": bid,
-        "ask": ask,
-        "bid_change": change,
-        "spread": (
-            ask - bid
-            if bid is not None
-            and ask is not None
-            else None
-        ),
-        "floor_strike": market.get(
-            "floor_strike"
-        ),
-        "cap_strike": market.get(
-            "cap_strike"
-        ),
-        "close_time": market.get(
-            "close_time"
-        ),
-        "remaining_seconds": remaining,
-        "exchange_update_age": exchange_age,
-        "observed_at": observed_at,
-        "status": status,
-        "result": result,
-        "usable": usable,
-        "risk": risk,
-        "severity": severity
-    }
-
-
-# ==================================================
-# WEAKEST LEG RANKING
-# ==================================================
-
-def rank_legs(records):
-
-    eligible = [
-        record for record in records
-        if record.get("usable")
-        or record.get("risk") == "SETTLED LOSS"
-    ]
-
-    eligible.sort(
-        key=lambda record: (
-            -record.get("severity", 0),
-            record["bid"]
-            if record.get("bid") is not None
-            else 1,
-            record["bid_change"]
-            if record.get("bid_change") is not None
-            else 0
-        )
+        and ask is not None
+        and (bid != old_bid or ask != old_ask)
     )
 
-    return eligible[:5]
+    record["snapshot_changed"] = changed
+
+    record["snapshot_received_at"] = observed_at
+
+    # Market updated_time is not necessarily a
+    # quote-specific timestamp. Never promote a
+    # stale snapshot to verified simply because
+    # the HTTP request succeeded.
+
+    record["quote_timestamp_verified"] = False
+
+    record["quote_freshness_evidence"] = (
+        "SNAPSHOT CHANGE OBSERVED"
+        if changed
+        else "NO QUOTE SPECIFIC TIMESTAMP"
+    )
+
+    return enrich_leg(record)
+
+
+engine["observe_leg"] = observe_leg
 
 
 # ==================================================
-# COMBO MONITOR
+# ACTIVE COMBO MONITOR
 # ==================================================
 
 def scan_combo():
 
     combo = STATE["combo"]
-
     legs = combo["legs"]
 
-    tickers = list(dict.fromkeys(
-        [leg["ticker"] for leg in legs]
-        + [combo["ticker"]]
-    ))
+    assets = {
+        asset_name(leg["ticker"])
+        for leg in legs
+    }
 
-    markets = batch_markets(tickers)
+    assets.discard(None)
+
+    # Retrieve all individual markets together.
+
+    tickers = [
+        leg["ticker"] for leg in legs
+    ]
+
+    markets = engine["batch_markets"](tickers)
 
     observed_at = time.time()
+
+    combo_market = {}
+    book = {}
+
+    # Separate multivariate contract request.
+
+    try:
+
+        combo_market = engine["get_market"](
+            combo["ticker"]
+        )
+
+        log(
+            "COMBO MARKET",
+            ticker=combo["ticker"],
+            status=combo_market.get("status"),
+            yes_bid=quote(
+                combo_market, "yes", "bid"
+            ),
+            yes_ask=quote(
+                combo_market, "yes", "ask"
+            ),
+            updated_time=combo_market.get(
+                "updated_time"
+            )
+        )
+
+    except Exception as exc:
+
+        log(
+            "COMBO MARKET UNAVAILABLE",
+            error=str(exc)
+        )
+
+    # Separate order book request.
+
+    try:
+
+        book = combo_orderbook(
+            combo["ticker"]
+        )
+
+        log(
+            "COMBO ORDERBOOK",
+            ticker=combo["ticker"],
+            **book
+        )
+
+    except Exception as exc:
+
+        log(
+            "COMBO ORDERBOOK UNAVAILABLE",
+            error=str(exc)
+        )
+
+    refresh_prices(assets)
 
     records = []
 
     for leg in legs:
 
-        market = markets.get(
-            leg["ticker"]
-        )
+        market = markets.get(leg["ticker"])
 
         if market is None:
 
@@ -901,8 +853,7 @@ def scan_combo():
                 "side": leg["side"],
                 "risk": "BATCH MARKET MISSING",
                 "usable": False,
-                "severity": 0,
-                "observed_at": observed_at
+                "severity": 0
             }
 
         else:
@@ -913,271 +864,135 @@ def scan_combo():
 
         records.append(record)
 
-        log("LEG", **record)
+        log("ACTIVE LEG", **record)
 
     STATE["observations"] = {
         record["ticker"]: record
         for record in records
     }
 
-    combo_market = markets.get(
-        combo["ticker"], {}
+    # Rank only the available reference evidence.
+    # This is not a probability or cash-out model.
+
+    reference_risks = [
+        record for record in records
+        if record.get(
+            "signed_strike_distance_pct"
+        ) is not None
+    ]
+
+    reference_risks.sort(
+        key=lambda record: (
+            record["signed_strike_distance_pct"]
+        )
     )
 
-    combo_bid = quote(
-        combo_market, "yes", "bid"
-    )
-
-    combo_ask = quote(
-        combo_market, "yes", "ask"
-    )
-
-    combo_updated = timestamp(
-        combo_market.get("updated_time")
-    )
-
-    combo_age = (
-        observed_at - combo_updated
-        if combo_updated is not None
-        else None
-    )
-
-    combo_quote_usable = (
-        active_market(combo_market)
-        and combo_bid is not None
-        and combo_ask is not None
-        and combo_bid <= combo_ask
-        and combo_age is not None
-        and -5 <= combo_age <= MAX_QUOTE_AGE
-    )
+    reversals = [
+        record for record in records
+        if record.get("reversal") in (
+            "ADVERSE REFERENCE STRIKE CROSS",
+            "FAVORABLE REFERENCE STRIKE CROSS"
+        )
+        or record.get("momentum_signal") in (
+            "POTENTIAL ADVERSE REVERSAL",
+            "POTENTIAL FAVORABLE REVERSAL"
+        )
+    ]
 
     usable = sum(
         bool(record.get("usable"))
         for record in records
     )
 
-    settled_wins = sum(
+    wins = sum(
         record.get("risk") == "SETTLED WIN"
         for record in records
     )
 
-    settled_losses = sum(
+    losses = sum(
         record.get("risk") == "SETTLED LOSS"
         for record in records
     )
 
-    coverage_complete = (
-        usable + settled_wins + settled_losses
-        == len(legs)
-    )
+    # Recheck source freshness after network calls.
+
+    current_references = [
+        record for record in reference_risks
+        if fresh_price(record.get("asset"))
+    ]
+
+    current_tickers = {
+        record["ticker"]
+        for record in current_references
+    }
+
+    reversals = [
+        record for record in reversals
+        if record["ticker"] in current_tickers
+    ]
 
     unknown = [
-        {
-            "ticker": record["ticker"],
-            "risk": record["risk"]
-        }
+        record["ticker"]
         for record in records
-        if not record.get("usable")
+        if record["ticker"] not in current_tickers
         and record.get("risk") not in (
-            "SETTLED WIN",
-            "SETTLED LOSS"
+            "SETTLED WIN", "SETTLED LOSS"
         )
     ]
 
-    weakest = rank_legs(records)
-
-    warnings = [
-        record for record in weakest
-        if record.get("severity", 0) >= 40
-    ]
-
-    if settled_losses:
-
-        risk_state = "SETTLED LEG LOSS OBSERVED"
-
-    elif not coverage_complete:
-
-        risk_state = "INCOMPLETE DATA"
-
-    elif warnings:
-
-        risk_state = "QUOTE WARNINGS PRESENT"
-
-    else:
-
-        risk_state = "NO QUOTE WARNING"
-
     log(
-        "COMBO SUMMARY",
-        combo=combo["ticker"],
-        source=combo["source"],
+        "ACTIVE COMBO SUMMARY",
+        ticker=combo["ticker"],
         total_legs=len(legs),
-        usable_quote_snapshots=usable,
-        settled_wins=settled_wins,
-        settled_losses=settled_losses,
-        unknown_legs=unknown,
-        coverage_complete=coverage_complete,
-        risk_state=risk_state,
-        weakest_legs=weakest,
-        combo_yes_bid=(
-            combo_bid
-            if combo_quote_usable
-            else None
+        batch_markets_returned=len(markets),
+        usable_market_snapshots=usable,
+        quote_timestamp_verified=False,
+        reference_price_coverage=len(
+            current_references
         ),
-        combo_yes_ask=(
-            combo_ask
-            if combo_quote_usable
-            else None
+        settled_wins=wins,
+        settled_losses=losses,
+        unknown_reference_legs=unknown,
+        weakest_reference_legs=current_references[:5],
+        reversal_signals=reversals,
+        combo_market_retrieved=bool(combo_market),
+        combo_orderbook_retrieved=bool(book),
+        combo_best_yes_bid=book.get(
+            "best_yes_bid"
         ),
-        combo_market_update_age=combo_age,
+        combo_best_yes_bid_quantity=book.get(
+            "best_yes_bid_quantity"
+        ),
+        coverage_complete=False,
         cashout="NOT VERIFIED",
         joint_probability="NOT ESTIMATED",
-        requests=REQUEST_COUNT,
-        cooldown=cooling(),
+        recommendation="NOT GENERATED",
         mode="SHADOW READ ONLY"
     )
 
-    save_state()
+    engine["save_state"]()
+
+
+engine["scan_combo"] = scan_combo
 
 
 # ==================================================
-# MAIN WORKER
+# START V11.2
 # ==================================================
 
-def main():
+log(
+    "ACTIVE GUARDIAN STARTUP",
+    version="V11.2",
+    base_commit=PIN,
+    shadow_mode=True,
+    trading_enabled=False,
+    telegram_enabled=False,
+    separate_combo_market=True,
+    separate_orderbook=True,
+    independent_prices=True,
+    strike_distance=True,
+    reversal_detection=True,
+    twelve_data_configured=bool(TWELVE_KEY)
+)
 
-    global REQUEST_COUNT
-
-    log(
-        "STARTUP",
-        version=VERSION,
-        mode="SHADOW READ ONLY",
-        trading_enabled=False,
-        telegram_enabled=False,
-        interval_seconds=INTERVAL,
-        request_budget=REQUEST_BUDGET,
-        manual_mode=bool(MANUAL_TICKER)
-    )
-
-    while True:
-
-        start = time.monotonic()
-
-        REQUEST_COUNT = 0
-
-        try:
-
-            if cooling():
-
-                log(
-                    "COOLDOWN ACTIVE",
-                    remaining_seconds=max(
-                        0,
-                        STATE.get(
-                            "cooldown_until", 0
-                        ) - time.time()
-                    )
-                )
-
-            else:
-
-                combo = STATE.get("combo")
-
-                if MANUAL_TICKER:
-
-                    if (
-                        not combo
-                        or combo.get("ticker")
-                        != MANUAL_TICKER
-                        or combo.get("source")
-                        != "MANUAL"
-                    ):
-
-                        market = get_market(
-                            MANUAL_TICKER
-                        )
-
-                        register_combo(
-                            market, "MANUAL"
-                        )
-
-                        combo = STATE["combo"]
-
-                else:
-
-                    if (
-                        combo
-                        and combo.get("source")
-                        != "AUTO PUBLIC"
-                    ):
-
-                        STATE.pop("combo", None)
-                        STATE["observations"] = {}
-                        combo = None
-
-                    if combo:
-
-                        close = timestamp(
-                            combo.get("close_time")
-                        )
-
-                        if (
-                            close is None
-                            or close <= time.time()
-                        ):
-
-                            log(
-                                "COMBO EXPIRED",
-                                ticker=combo["ticker"]
-                            )
-
-                            STATE.pop("combo", None)
-                            STATE["observations"] = {}
-                            STATE["next_discovery"] = 0
-
-                            combo = None
-
-                    if not combo:
-
-                        market = discover_combo()
-
-                        if market is not None:
-
-                            register_combo(
-                                market,
-                                "AUTO PUBLIC"
-                            )
-
-                            combo = STATE["combo"]
-
-                if combo:
-
-                    scan_combo()
-
-                else:
-
-                    log(
-                        "AWAITING PUBLIC COMBO",
-                        requests=REQUEST_COUNT,
-                        coverage_complete=False
-                    )
-
-        except Exception as exc:
-
-            log(
-                "WORKER ERROR",
-                error=str(exc),
-                requests=REQUEST_COUNT,
-                coverage_complete=False,
-                cashout="NOT VERIFIED"
-            )
-
-        elapsed = time.monotonic() - start
-
-        time.sleep(
-            max(1, INTERVAL - elapsed)
-        )
-
-
-if __name__ == "__main__":
-    main()
+engine["main"]()
