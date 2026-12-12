@@ -1,6 +1,7 @@
 
 import os
 import io
+import re
 import json
 import base64
 import urllib.request
@@ -8,24 +9,114 @@ import urllib.error
 
 from PIL import Image
 
-VERSION = "DOOM GEMINI VISION"
+VERSION = "DOOM GEMINI V2"
 
 MODEL = os.getenv(
     "DOOM_GEMINI_MODEL",
-    "gemini-2.5-flash"
+    "gemini-3.5-flash-lite"
 )
+
+BASE = (
+    "https://generativelanguage.googleapis.com"
+    "/v1beta/"
+)
+
+
+def log_error(exc, key):
+
+    try:
+        data = json.loads(
+            exc.read().decode("utf-8")
+        )
+
+        error = data.get("error", {})
+
+        message = str(
+            error.get("message", "")
+        ).replace(key, "[REDACTED]")
+
+        message = re.sub(
+            r"AIza[\w-]+",
+            "[REDACTED]",
+            message
+        )
+
+        print(
+            VERSION,
+            "HTTP ERROR",
+            exc.code,
+            error.get("status"),
+            message[:500],
+            flush=True
+        )
+
+    except Exception:
+
+        print(
+            VERSION,
+            "HTTP ERROR",
+            exc.code,
+            flush=True
+        )
+
+
+def list_models(key):
+
+    request = urllib.request.Request(
+        BASE + "models?pageSize=100",
+        headers={
+            "x-goog-api-key": key
+        }
+    )
+
+    try:
+
+        with urllib.request.urlopen(
+            request,
+            timeout=10
+        ) as response:
+
+            data = json.load(response)
+
+        models = [
+            item["name"]
+            for item in data.get("models", [])
+            if "generateContent" in
+            item.get(
+                "supportedGenerationMethods",
+                []
+            )
+        ]
+
+        print(
+            VERSION,
+            "AVAILABLE MODELS",
+            json.dumps(models),
+            flush=True
+        )
+
+    except Exception as exc:
+
+        print(
+            VERSION,
+            "MODEL LIST ERROR",
+            type(exc).__name__,
+            flush=True
+        )
 
 
 def gemini_vision(path, prompt):
 
-    key = os.getenv("GEMINI_API_KEY")
+    key = os.getenv("GEMINI_API_KEY", "").strip()
 
     if not key:
+
         print(
             VERSION,
             "KEY MISSING",
             flush=True
         )
+
         return None
 
     with Image.open(path) as image:
@@ -48,33 +139,36 @@ def gemini_vision(path, prompt):
     payload = {
         "contents": [
             {
+                "role": "user",
                 "parts": [
-                    {"text": prompt},
                     {
-                        "inline_data": {
-                            "mime_type": "image/jpeg",
+                        "text": prompt
+                    },
+                    {
+                        "inlineData": {
+                            "mimeType": "image/jpeg",
                             "data": encoded
                         }
                     }
                 ]
             }
-        ],
-        "generationConfig": {
-            "temperature": 0,
-            "responseMimeType": "application/json",
-            "maxOutputTokens": 4096
-        }
+        ]
     }
 
-    url = (
-        "https://generativelanguage.googleapis.com"
-        "/v1beta/models/"
-        + MODEL
-        + ":generateContent"
-    )
+    model = MODEL.strip()
+
+    if model.startswith("models/"):
+        model = model[7:]
+
+    if not re.fullmatch(
+        r"[A-Za-z0-9._-]+",
+        model
+    ):
+        return None
 
     request = urllib.request.Request(
-        url,
+        BASE + "models/" + model
+        + ":generateContent",
         data=json.dumps(payload).encode(),
         headers={
             "Content-Type": "application/json",
@@ -102,6 +196,14 @@ def gemini_vision(path, prompt):
         candidate = candidates[0]
 
         if candidate.get("finishReason") != "STOP":
+
+            print(
+                VERSION,
+                "INCOMPLETE RESPONSE",
+                candidate.get("finishReason"),
+                flush=True
+            )
+
             return None
 
         parts = candidate.get(
@@ -112,6 +214,19 @@ def gemini_vision(path, prompt):
             part.get("text", "")
             for part in parts
             if not part.get("thought", False)
+        ).strip()
+
+        output = re.sub(
+            r"^```(?:json)?\s*",
+            "",
+            output,
+            flags=re.I
+        )
+
+        output = re.sub(
+            r"\s*```$",
+            "",
+            output
         )
 
         data = json.loads(output)
@@ -121,7 +236,8 @@ def gemini_vision(path, prompt):
 
         print(
             VERSION,
-            "VISION RESPONSE RECEIVED",
+            "VISION SUCCESS",
+            model,
             flush=True
         )
 
@@ -129,12 +245,10 @@ def gemini_vision(path, prompt):
 
     except urllib.error.HTTPError as exc:
 
-        print(
-            VERSION,
-            "HTTP ERROR",
-            exc.code,
-            flush=True
-        )
+        log_error(exc, key)
+
+        if exc.code in (400, 404):
+            list_models(key)
 
     except Exception as exc:
 
