@@ -13,35 +13,25 @@ from decimal import Decimal, InvalidOperation
 from PIL import Image, ImageOps
 
 import doom_review_ocr as vision
+import doom_history as historical
 
-VERSION = "DOOM MULTI MARKET V2"
+VERSION = "DOOM HISTORICAL V3"
 
 LIVE = (
     os.getenv("DOOM_BETA_LIVE") == "1"
     and os.getenv("DOOM_SHADOW_MODE") == "0"
 )
 
-os.environ["DOOM_SHADOW_MODE"] = (
-    "0" if LIVE else "1"
-)
-
-os.environ["DOOM_UNIFIED_LIVE"] = (
-    "1" if LIVE else "0"
-)
-
-os.environ["DOOM_V13_LIVE"] = (
-    "1" if LIVE else "0"
-)
+os.environ["DOOM_SHADOW_MODE"] = "0" if LIVE else "1"
+os.environ["DOOM_UNIFIED_LIVE"] = "1" if LIVE else "0"
+os.environ["DOOM_V13_LIVE"] = "1" if LIVE else "0"
 
 ROOT = (
     "https://raw.githubusercontent.com/"
     "Tylovesfood123/DOOM6-LIVE/"
 )
 
-UNIFIED = (
-    "46fa5f95f773326585a9360afe6d51e425fde939"
-)
-
+UNIFIED = "46fa5f95f773326585a9360afe6d51e425fde939"
 GUARDIAN = "doom-v13-stay-exit"
 
 ET = ZoneInfo("America/New_York")
@@ -62,24 +52,16 @@ ORIGINAL_EXTRACT = vision.extract_prices
 
 
 def log(*args):
-
     print(VERSION, *args, flush=True)
 
 
 def number(value):
-
     try:
-
         value = float(value)
-
         if math.isfinite(value):
-
             return value
-
     except (ValueError, TypeError):
-
         pass
-
     return None
 
 
@@ -90,7 +72,6 @@ def extract_grid_prices(block):
     )
 
     if pending:
-
         return None, current, expiry, pending
 
     if strike is None:
@@ -103,7 +84,6 @@ def extract_grid_prices(block):
         targets.discard(None)
 
         if len(targets) == 1:
-
             strike = next(iter(targets))
 
     return strike, current, expiry, pending
@@ -117,7 +97,6 @@ def load_module(ref, name):
     for delay in (0, 1, 3):
 
         if delay:
-
             time.sleep(delay)
 
         try:
@@ -127,9 +106,7 @@ def load_module(ref, name):
                 timeout=40
             ) as response:
 
-                source = response.read().decode(
-                    "utf-8"
-                )
+                source = response.read().decode("utf-8")
 
             namespace = {
                 "__name__": name,
@@ -137,11 +114,7 @@ def load_module(ref, name):
             }
 
             exec(
-                compile(
-                    source,
-                    name + ".py",
-                    "exec"
-                ),
+                compile(source, name + ".py", "exec"),
                 namespace
             )
 
@@ -149,15 +122,9 @@ def load_module(ref, name):
 
         except Exception as exc:
 
-            log(
-                "MODULE ERROR",
-                name,
-                type(exc).__name__
-            )
+            log("MODULE ERROR", name, type(exc).__name__)
 
-    raise RuntimeError(
-        "Module unavailable: " + name
-    )
+    raise RuntimeError("Module unavailable: " + name)
 
 
 def send(engine, chat, message):
@@ -168,10 +135,7 @@ def send(engine, chat, message):
 
     except Exception as exc:
 
-        log(
-            "SEND ERROR",
-            type(exc).__name__
-        )
+        log("SEND ERROR", type(exc).__name__)
 
 
 def download(engine, file_id, path):
@@ -179,30 +143,22 @@ def download(engine, file_id, path):
     for delay in (0, 1, 3):
 
         if delay:
-
             time.sleep(delay)
 
         try:
 
             path.unlink(missing_ok=True)
 
-            engine["download_image"](
-                file_id,
-                path
-            )
+            engine["download_image"](file_id, path)
 
             with Image.open(path) as image:
-
                 image.verify()
 
             return True
 
         except Exception as exc:
 
-            log(
-                "DOWNLOAD ERROR",
-                type(exc).__name__
-            )
+            log("DOWNLOAD ERROR", type(exc).__name__)
 
     return False
 
@@ -230,22 +186,15 @@ def read_markets(path):
             )
 
             if result:
-
                 candidates.append(result)
 
         except Exception as exc:
 
-            log(
-                "OCR ERROR",
-                type(exc).__name__
-            )
+            log("OCR ERROR", type(exc).__name__)
 
     collect(image)
 
-    full = (
-        candidates[0]
-        if candidates else None
-    )
+    full = candidates[0] if candidates else None
 
     grid = (
         not full
@@ -277,11 +226,9 @@ def read_markets(path):
         )
 
         if fallback:
-
             candidates.append(fallback)
 
     if not candidates:
-
         return None
 
     legs = {}
@@ -314,14 +261,9 @@ def read_markets(path):
 
                 conflicts.add(asset)
 
-            for field in (
-                "strike",
-                "current",
-                "expiry"
-            ):
+            for field in ("strike", "current", "expiry"):
 
                 if not old.get(field):
-
                     old[field] = row.get(field)
 
             old["pending"] = (
@@ -330,7 +272,6 @@ def read_markets(path):
             )
 
     for asset in conflicts:
-
         legs[asset]["strike"] = None
 
     for asset, row in legs.items():
@@ -359,11 +300,8 @@ def read_markets(path):
 def expiry_label(stamp):
 
     return datetime.fromtimestamp(
-        stamp,
-        ET
-    ).strftime(
-        "%I:%M %p ET"
-    ).lstrip("0")
+        stamp, ET
+    ).strftime("%I:%M %p ET").lstrip("0")
 
 
 def normalize_expiry(value):
@@ -387,11 +325,7 @@ def same_strike(displayed, exchange):
             and first == second
         )
 
-    except (
-        InvalidOperation,
-        ValueError,
-        TypeError
-    ):
+    except (InvalidOperation, ValueError, TypeError):
 
         return False
 
@@ -401,11 +335,9 @@ def find_contract(engine, row):
     asset = row["asset"]
 
     if row.get("pending"):
-
         return None, "Target pending"
 
     if not row.get("strike"):
-
         return None, "Target unreadable"
 
     displayed_expiry = normalize_expiry(
@@ -415,16 +347,13 @@ def find_contract(engine, row):
     data = engine["kalshi"](
         "/markets",
         {
-            "series_ticker": (
-                "KX" + asset + "15M"
-            ),
+            "series_ticker": "KX" + asset + "15M",
             "status": "open",
             "limit": 100
         }
     )
 
     if data.get("cursor"):
-
         return None, "Incomplete market search"
 
     matches = []
@@ -434,22 +363,18 @@ def find_contract(engine, row):
         ticker = market.get("ticker", "")
 
         if engine["asset_of"](ticker) != asset:
-
             continue
 
         if not engine["active_market"](market):
-
             continue
 
         if market.get("cap_strike") is not None:
-
             continue
 
         if not same_strike(
             row["strike"],
             market.get("floor_strike")
         ):
-
             continue
 
         close = engine["epoch"](
@@ -457,13 +382,11 @@ def find_contract(engine, row):
         )
 
         if close is None:
-
             continue
 
         remaining = close - time.time()
 
         if not MIN_SECONDS <= remaining <= MAX_SECONDS:
-
             continue
 
         if displayed_expiry:
@@ -477,90 +400,104 @@ def find_contract(engine, row):
         matches.append(market)
 
     if len(matches) != 1:
-
         return None, "Exact active contract not found"
 
     return matches[0], None
 
 
-def inspect_book(engine, ticker, side):
+def inspect_books(engine, ticker):
 
     book = engine["orderbook"](ticker)
 
     levels = book.get("levels", {})
 
-    opposite = (
-        "no" if side == "yes" else "yes"
-    )
+    books = {}
 
-    bids = levels.get(side, [])
-    opposite_bids = levels.get(opposite, [])
+    for side in ("yes", "no"):
 
-    if not bids or not opposite_bids:
+        opposite = "no" if side == "yes" else "yes"
 
-        return None
+        bids = levels.get(side, [])
+        opposite_bids = levels.get(opposite, [])
 
-    bid = number(bids[0][0])
+        if not bids or not opposite_bids:
+            continue
 
-    opposite_bid = number(
-        opposite_bids[0][0]
-    )
+        bid = number(bids[0][0])
 
-    size = number(
-        opposite_bids[0][1]
-    )
+        opposite_bid = number(
+            opposite_bids[0][0]
+        )
 
-    if (
-        bid is None
-        or opposite_bid is None
-        or size is None
-    ):
+        size = number(
+            opposite_bids[0][1]
+        )
 
-        return None
+        if (
+            bid is None
+            or opposite_bid is None
+            or size is None
+        ):
+            continue
 
-    ask = round(
-        1 - opposite_bid,
-        6
-    )
+        ask = round(1 - opposite_bid, 6)
 
-    if not 0 < bid <= ask < 1:
+        if not 0 < bid <= ask < 1:
+            continue
 
-        return None
+        if size < 1:
+            continue
 
-    if size < 1:
+        books[side] = {
+            "bid": bid,
+            "ask": ask,
+            "size": size,
+            "spread": ask - bid
+        }
 
-        return None
-
-    return {
-        "bid": bid,
-        "ask": ask,
-        "size": size,
-        "spread": ask - bid
-    }
+    return books
 
 
 def skip(asset, reason):
 
-    return (
-        f"🟡 {asset} | SKIP\n"
-        f"{reason}"
-    )
+    return f"🟡 {asset} | SKIP\n{reason}"
 
 
 def analyze_contract(engine, row):
 
     asset = row["asset"]
 
-    market, reason = find_contract(
-        engine,
-        row
-    )
+    market, reason = find_contract(engine, row)
 
     if market is None:
-
         return skip(asset, reason)
 
     ticker = market["ticker"]
+
+    close = engine["epoch"](
+        market.get("close_time")
+    )
+
+    if close is None:
+        return skip(asset, "Expiry unavailable")
+
+    if asset not in historical.PAIRS:
+        return skip(asset, "Independent feed unsupported")
+
+    try:
+
+        history = historical.historical_candles(
+            engine, asset
+        )
+
+    except Exception as exc:
+
+        log("HISTORY ERROR", asset, type(exc).__name__)
+
+        return skip(
+            asset,
+            "Historical candles unavailable"
+        )
 
     engine["fetch_price"](asset)
 
@@ -569,207 +506,133 @@ def analyze_contract(engine, row):
     ).get(ticker)
 
     if not refreshed:
-
-        return skip(
-            asset,
-            "Live quote unavailable"
-        )
+        return skip(asset, "Quote unavailable")
 
     if not engine["active_market"](refreshed):
-
-        return skip(
-            asset,
-            "Contract closed"
-        )
+        return skip(asset, "Contract closed")
 
     if not same_strike(
         row["strike"],
         refreshed.get("floor_strike")
     ):
-
-        return skip(
-            asset,
-            "Target changed"
-        )
+        return skip(asset, "Target changed")
 
     if refreshed.get("cap_strike") is not None:
+        return skip(asset, "Unsupported contract")
 
-        return skip(
-            asset,
-            "Unsupported contract"
-        )
-
-    close = engine["epoch"](
+    if engine["epoch"](
         refreshed.get("close_time")
+    ) != close:
+        return skip(asset, "Expiry changed")
+
+    books = inspect_books(engine, ticker)
+
+    latest = engine["latest"](asset)
+
+    if not latest:
+        return skip(asset, "Live price unavailable")
+
+    stamp, price, source = latest
+
+    if not 0 <= time.time() - stamp <= MAX_PRICE_AGE:
+        return skip(asset, "Live price stale")
+
+    seconds = close - time.time()
+
+    if not MIN_SECONDS <= seconds <= MAX_SECONDS:
+        return skip(asset, "Invalid time window")
+
+    strike = float(row["strike"])
+    price = float(price)
+
+    model = historical.probability_model(
+        history,
+        price,
+        strike,
+        seconds
     )
 
-    if (
-        close is None
-        or not MIN_SECONDS
-        <= close - time.time()
-        <= MAX_SECONDS
-    ):
-
-        return skip(
-            asset,
-            "Insufficient time remaining"
-        )
-
-    rows = engine["analyze_market"](
-        refreshed
+    decision = historical.evaluate_entry(
+        model,
+        books
     )
 
-    if not rows:
+    up = model["up_probability"]
+    down = 1 - up
 
-        return skip(
-            asset,
-            "Independent price unavailable"
-        )
+    lines = [
+        f"{asset} | DOOM V3",
+        f"Target: ${strike:g}",
+        f"Live: ${price:g}",
+        f"Source: {source}",
+        f"Candles: {len(history)}",
+        f"Remaining: {int(seconds)}s",
+        f"UP estimate: {up:.1%}",
+        f"DOWN estimate: {down:.1%}",
+        "Experimental, uncalibrated model",
+        f"1m: {model['momentum_1m']:+.3%}",
+        f"3m: {model['momentum_3m']:+.3%}",
+        f"5m: {model['momentum_5m']:+.3%}",
+        f"Volatility: {model['volatility']:.3%}"
+    ]
 
-    aligned = []
+    if decision["signal"] == "PAPER CANDIDATE":
 
-    for item in rows:
+        direction = decision["direction"]
 
-        stamp = number(
-            item.get("source_time")
-        )
+        arrow = "⬆️" if direction == "UP" else "⬇️"
 
-        if stamp is None:
+        lines.extend([
+            f"{arrow} PAPER TAKE {direction}",
+            f"Entry: {decision['ask']:.1%}",
+            f"Model estimate: {decision['probability']:.1%}",
+            f"Break-even: {decision['break_even']:.1%}",
+            f"Estimated edge: {decision['estimated_edge']:+.1%}",
+            f"Liquidity: {decision['liquidity']:g}",
+            f"Spread: {decision['spread']:.1%}"
+        ])
 
-            continue
+    else:
 
-        if not 0 <= time.time() - stamp <= MAX_PRICE_AGE:
+        lines.extend([
+            "🟡 SKIP",
+            decision.get(
+                "reason",
+                "Insufficient estimated edge"
+            )
+        ])
 
-            continue
-
-        m1 = number(
-            item.get("momentum_1m")
-        )
-
-        m3 = number(
-            item.get("momentum_3m")
-        )
-
-        distance = number(
-            item.get("distance_pct")
-        )
-
-        if (
-            m1 is None
-            or m3 is None
-            or distance is None
-        ):
-
-            continue
-
-        side = item.get("side")
-
-        if side not in ("yes", "no"):
-
-            continue
-
-        sign = 1 if side == "yes" else -1
-
-        if (
-            distance > 0
-            and sign * m1 > 0
-            and sign * m3 > 0
-            and item.get("reversal")
-            == "ALIGNED MOMENTUM"
-        ):
-
-            aligned.append(item)
-
-    if len(aligned) != 1:
-
-        return skip(
-            asset,
-            "Mixed trend or insufficient history"
-        )
-
-    best = aligned[0]
-
-    direction = (
-        "UP"
-        if best["side"] == "yes"
-        else "DOWN"
+    lines.append(
+        f"Expiry: {expiry_label(close)}"
     )
 
-    book = inspect_book(
-        engine,
-        ticker,
-        best["side"]
+    log(
+        "V3 DECISION",
+        asset,
+        decision["signal"],
+        "CANDLES",
+        len(history)
     )
 
-    if not book:
-
-        return skip(
-            asset,
-            "No executable liquidity"
-        )
-
-    if (
-        time.time() - best["source_time"]
-        > MAX_PRICE_AGE
-    ):
-
-        return skip(
-            asset,
-            "Price became stale"
-        )
-
-    if close - time.time() < MIN_SECONDS:
-
-        return skip(
-            asset,
-            "Expiration too close"
-        )
-
-    price = number(best.get("price"))
-    strike = number(best.get("strike"))
-
-    if price is None or strike is None:
-
-        return skip(
-            asset,
-            "Price unavailable"
-        )
-
-    arrow = (
-        "⬆️" if direction == "UP" else "⬇️"
-    )
-
-    return "\n".join([
-        f"{arrow} {asset} | {direction} LEAN",
-        f"Target: ${strike}",
-        f"Live price: ${price}",
-        f"Distance: ${price - strike:+.8g}",
-        "Trend: 1m + 3m aligned",
-        f"Entry: {book['ask']:.1%}",
-        f"Spread: {book['spread']:.1%}",
-        f"Liquidity: {book['size']:g}",
-        f"Expiry: {expiry_label(close)}",
-        "Entry decision: SKIP — edge unverified"
-    ])
+    return "\n".join(lines)
 
 
 def analyze_screenshot(engine, result):
 
     if not result:
-
         return "🟡 SKIP\nScreenshot unreadable."
 
     legs = result.get("legs", {})
 
     if not legs:
-
         return "🟡 SKIP\nNo markets recognized."
 
     started = time.monotonic()
 
     reports = [
-        "DOOM | LIVE MARKET SCAN",
-        f"Markets recognized: {len(legs)}"
+        "DOOM V3 | HISTORICAL MARKET SCAN",
+        f"Markets recognized: {len(legs)}",
+        "Experimental paper signals only."
     ]
 
     for asset, row in legs.items():
@@ -807,7 +670,7 @@ def analyze_screenshot(engine, result):
 
         reports.append(
             "COMBO: SKIP\n"
-            "Individual trends assessed. "
+            "Individual markets analyzed. "
             "Joint probability, selected sides "
             "and executable combo price "
             "not verified."
@@ -827,7 +690,6 @@ def install_reader(engine):
         )
 
         if chat != str(engine["OWNER"]):
-
             return
 
         photos = message.get("photo", [])
@@ -846,7 +708,6 @@ def install_reader(engine):
             file_id = document.get("file_id")
 
         if not file_id:
-
             return original(message)
 
         stamp = message.get("date")
@@ -874,11 +735,7 @@ def install_reader(engine):
 
                 path = Path(folder) / "screen.jpg"
 
-                if not download(
-                    engine,
-                    file_id,
-                    path
-                ):
+                if not download(engine, file_id, path):
 
                     send(
                         engine,
@@ -890,32 +747,39 @@ def install_reader(engine):
 
                 result = read_markets(path)
 
-            reply = analyze_screenshot(
-                engine,
-                result
-            )
+            reply = analyze_screenshot(engine, result)
 
-            send(
-                engine,
-                chat,
-                reply
-            )
+            if len(reply) <= 3900:
+
+                send(engine, chat, reply)
+
+            else:
+
+                chunk = ""
+
+                for section in reply.split("\n\n"):
+
+                    if len(chunk) + len(section) > 3900:
+
+                        if chunk:
+                            send(engine, chat, chunk)
+
+                        chunk = ""
+
+                    chunk += section + "\n\n"
+
+                if chunk:
+                    send(engine, chat, chunk)
 
             log(
                 "DECISION COMPLETE",
-                round(
-                    time.monotonic() - started,
-                    2
-                ),
+                round(time.monotonic() - started, 2),
                 "SECONDS"
             )
 
         except Exception as exc:
 
-            log(
-                "PIPELINE ERROR",
-                type(exc).__name__
-            )
+            log("PIPELINE ERROR", type(exc).__name__)
 
             send(
                 engine,
@@ -945,20 +809,11 @@ Target $59.3674
 
     assert len(result["legs"]) == 3
 
-    assert (
-        result["legs"]["XRP"]["strike"]
-        == "0.7795"
-    )
+    assert result["legs"]["XRP"]["strike"] == "0.7795"
 
-    assert (
-        result["legs"]["SOL"]["strike"]
-        == "57.8082"
-    )
+    assert result["legs"]["SOL"]["strike"] == "57.8082"
 
-    assert (
-        result["legs"]["HYPE"]["strike"]
-        == "59.3674"
-    )
+    assert result["legs"]["HYPE"]["strike"] == "59.3674"
 
     detail = vision.parse("""
 BTC 15 min
@@ -968,22 +823,65 @@ TARGET
 $47,448
 """)
 
-    assert (
-        detail["legs"]["BTC"]["strike"]
-        == "47477.42"
+    assert detail["legs"]["BTC"]["strike"] == "47477.42"
+
+    assert same_strike("0.7795", 0.7795)
+
+    assert not same_strike("0.7795", 0.7796)
+
+    historical.self_test()
+
+    now = int(time.time()) // 60 * 60
+
+    rising = [
+        (now - (61 - i) * 60, 100 + i * 0.05)
+        for i in range(61)
+    ]
+
+    falling = [
+        (now - (61 - i) * 60, 103 - i * 0.05)
+        for i in range(61)
+    ]
+
+    up_model = historical.probability_model(
+        rising, 103, 102, 300
     )
 
-    assert same_strike(
-        "0.7795",
-        0.7795
+    down_model = historical.probability_model(
+        falling, 100, 101, 300
     )
 
-    assert not same_strike(
-        "0.7795",
-        0.7796
+    test_books = {
+        "yes": {
+            "ask": 0.50,
+            "bid": 0.48,
+            "size": 100
+        },
+        "no": {
+            "ask": 0.52,
+            "bid": 0.50,
+            "size": 100
+        }
+    }
+
+    up_result = historical.evaluate_entry(
+        up_model, test_books
     )
+
+    down_result = historical.evaluate_entry(
+        down_model, test_books
+    )
+
+    assert up_result.get("direction") == "UP"
+
+    assert down_result.get("direction") == "DOWN"
+
+    assert historical.evaluate_entry(
+        up_model, {}
+    )["signal"] == "SKIP"
 
     log("GRID REGRESSION TEST PASSED")
+    log("HISTORICAL DECISION TEST PASSED")
 
 
 def main():
@@ -1018,6 +916,9 @@ def main():
             "LIVE", LIVE,
             "GRID_READER", True,
             "MULTI_MARKET", True,
+            "HISTORICAL", True,
+            "PROBABILITY_MODEL", True,
+            "PAPER_SIGNALS", True,
             "TRADING", False
         )
 
