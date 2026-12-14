@@ -1,12 +1,10 @@
 
 import doom_v13 as d
-import time
+import doom_flow as flow
 import math
 import sqlite3
 import os
 import statistics
-
-d.VERSION = "DOOM V14 MARKET INTELLIGENCE"
 
 db = sqlite3.connect(
     os.getenv("DOOM_DB", "doom_v14.sqlite")
@@ -26,6 +24,7 @@ db.commit()
 
 def scan():
     d.scan()
+    flow.scan_flow()
 
     for m in d.markets:
         ticker = m["ticker"]
@@ -67,8 +66,29 @@ def scan():
                 1 + math.erf(z / math.sqrt(2))
             )
 
-            side = "yes" if p >= 0.5 else "no"
-            prob = max(p, 1 - p)
+            momentum = (
+                statistics.mean(h[-3:]) /
+                statistics.mean(h[-12:]) - 1
+            )
+
+            book = flow.books.get(ticker)
+
+            if book is None:
+                continue
+
+            if p >= 0.60 and momentum > 0 and book > 0.10:
+                side = "yes"
+                verdict = "UP"
+                prob = p
+
+            elif p <= 0.40 and momentum < 0 and book < -0.10:
+                side = "no"
+                verdict = "DOWN"
+                prob = 1 - p
+
+            else:
+                print(f"{asset} | WAIT", flush=True)
+                continue
 
             ask = float(fresh[side + "_ask_dollars"])
 
@@ -88,23 +108,22 @@ def scan():
             db.commit()
 
             d.notify(
-                f"{d.VERSION}\n\n"
-                f"PAPER SIGNAL: {asset} {side.upper()}\n"
+                "DOOM V14.2 | UNIFIED SIGNAL\n\n"
+                f"{asset} | {verdict}\n"
                 f"Model estimate: {prob:.1%}\n"
-                f"Contract ask: ${ask:.2f}\n"
+                f"Spot: {h[-1]}\n"
+                f"Strike: {strike}\n"
+                f"Momentum: {momentum:+.3%}\n"
+                f"Book pressure: {book:+.1%}\n"
+                f"Ask: ${ask:.2f}\n"
                 f"Estimated edge: {edge:.1%}\n"
                 f"Remaining: {int(left)}s\n"
                 f"Market: {ticker}\n\n"
-                "Experimental model.\n"
-                "No automatic trades."
+                "Experimental paper signal."
             )
 
         except Exception as exc:
-            print(
-                "Market unavailable",
-                type(exc).__name__,
-                flush=True
-            )
+            print(asset, type(exc).__name__, flush=True)
 
     pending = db.execute(
         "SELECT ticker,side FROM predictions "
@@ -128,37 +147,26 @@ def scan():
         except Exception:
             pass
 
-    n, w = db.execute(
-        "SELECT count(*),sum(side=result) "
-        "FROM predictions WHERE result IS NOT NULL"
-    ).fetchone()
+    rows = db.execute(
+        "SELECT side,ask,result FROM predictions "
+        "WHERE result IS NOT NULL"
+    ).fetchall()
 
-    accuracy = (w or 0) / n if n else 0
+    wins = sum(side == result for side, ask, result in rows)
+
+    pnl = sum(
+        (1 if side == result else 0)
+        - ask
+        - math.ceil(7 * ask * (1 - ask)) / 100
+        for side, ask, result in rows
+    )
+
+    accuracy = wins / len(rows) if rows else 0
 
     print(
-        f"V14 | Settled: {n} | "
-        f"Correct: {w or 0} | "
-        f"Accuracy: {accuracy:.1%}",
+        f"V14.2 | Settled: {len(rows)} | "
+        f"Wins: {wins} | "
+        f"Accuracy: {accuracy:.1%} | "
+        f"Paper PnL: ${pnl:.2f}",
         flush=True
     )
-
-
-if __name__ == "__main__":
-    d.notify(
-        "DOOM V14 MARKET INTELLIGENCE\n"
-        "Paper intelligence started.\n"
-        "Entry analysis enabled.\n"
-        "Settlement tracking enabled."
-    )
-
-    while True:
-        start = time.monotonic()
-
-        try:
-            scan()
-        except Exception as exc:
-            print(type(exc).__name__, flush=True)
-
-        time.sleep(
-            max(1, d.INTERVAL - (time.monotonic() - start))
-        )
