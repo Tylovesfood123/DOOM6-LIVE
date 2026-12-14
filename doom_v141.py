@@ -2,17 +2,28 @@
 import time
 import doom_v13 as d
 import doom_v14 as intelligence
-import doom_flow as flow
 
-d.VERSION = "DOOM V14.1 ORDER FLOW"
+d.VERSION = "DOOM V14.3 SMART FILTER"
 
-d.notify(
-    "DOOM V14.1 ONLINE\n"
-    "Market intelligence enabled.\n"
-    "Large-trade monitoring enabled.\n"
-    "Order book monitoring enabled.\n"
-    "Settlement tracking enabled.\n"
-    "Paper testing only."
+original_notify = d.notify
+
+
+def filtered_notify(message):
+    if "UNIFIED SIGNAL" in message:
+        original_notify(message)
+    else:
+        print(message, flush=True)
+
+
+d.notify = filtered_notify
+
+original_notify(
+    "DOOM V14.3 ONLINE\n\n"
+    "Smart alert filtering enabled.\n"
+    "Order flow monitoring enabled.\n"
+    "Qualified paper signals only.\n"
+    "Performance tracking enabled.\n"
+    "No automatic trades."
 )
 
 while True:
@@ -21,12 +32,11 @@ while True:
     try:
         intelligence.scan()
     except Exception as exc:
-        print("INTELLIGENCE:", type(exc).__name__)
-
-    try:
-        flow.scan_flow()
-    except Exception as exc:
-        print("ORDER FLOW:", type(exc).__name__)
+        print(
+            "SCANNER ERROR:",
+            type(exc).__name__,
+            flush=True
+        )
 
     elapsed = time.monotonic() - started
     time.sleep(max(1, d.INTERVAL - elapsed))
