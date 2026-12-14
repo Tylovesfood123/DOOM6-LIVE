@@ -8,6 +8,9 @@ COPY doom_v14.py .
 COPY doom_flow.py .
 COPY doom_v141.py .
 
-ENV PYTHONUNBUFFERED=1
+RUN mkdir -p /data
 
-CMD ["python", "-u", "doom_v141.py"]
+ENV PYTHONUNBUFFERED=1
+ENV DOOM_DB=/data/doom_v14.sqlite
+
+CMD ["sh", "-c", "mkdir -p /data && python -u doom_v141.py"]
